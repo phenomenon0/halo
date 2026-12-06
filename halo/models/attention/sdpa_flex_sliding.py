@@ -11,7 +11,14 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
+from halo.hardware import is_hopper_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
+from halo.kernels.gemma4_fused_head import install_gemma4_runtime_optimizations
+from halo.kernels.wide_head_attention import (
+    key_intervals_async,
+    wide_head_attention,
+    wide_head_supported,
+)
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
@@ -19,6 +26,8 @@ from halo.models.attention.selection import (
     FLASH_MAX_HEAD_DIM,
     declared_model_class,
     effective_attn_implementation,
+    flash_attention_deterministic,
+    flash_kernel,
     has_attention_logit_softcap,
     has_head_dim_beyond_flash,
 )
@@ -75,6 +84,12 @@ _INTERVAL_ROWS = 256
 # On the dense mask (empty for a mask SDPA serves), so every layer of a forward shares them and they are freed with it.
 _BLOCK_MASKS_ATTR = "_flex_sliding_block_masks"
 _DOCUMENTS_ATTR = "_flex_sliding_documents"
+_KNOWN_CONTIGUOUS_ATTR = "_flex_sliding_known_contiguous"
+_PACKED_INTERVALS_ATTR = "_flex_sliding_packed_intervals"
+_WIDE_INTERVALS_ATTR = "_flex_sliding_wide_intervals"
+_PLAIN_SLIDING_WINDOW_ATTR = "_flex_sliding_plain_window"
+_PLAIN_SLIDING_SENTINEL_ATTR = "_flex_sliding_plain_sentinel"
+_fa3_sliding_cached: object = False  # False = unprobed, None = unavailable, else callable
 # ``custom_mask_type`` of the mem-efficient kernel: causal from each document's first query and key.
 _CAUSAL_FROM_TOP_LEFT = 1
 
@@ -95,6 +110,11 @@ def _pad_to_tile(length: int) -> int:
 def key_intervals(allowed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Per query, the first and last key of a boolean ``[Q, K]`` mask as int32 ``[Q]`` tensors (an empty row gets
     ``first = K``, ``last = -1``), or ``None`` when some query's keys are not one contiguous run."""
+    if allowed.is_cuda:
+        first, last, non_contig = key_intervals_async(allowed)
+        if non_contig.item():
+            return None
+        return first, last
     q_len, kv_len = allowed.shape
     first = torch.empty(q_len, dtype=torch.int32, device=allowed.device)
     last = torch.empty_like(first)
@@ -110,6 +130,12 @@ def key_intervals(allowed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | 
         last[start : start + rows.shape[0]] = torch.where(empty, -1, lo + count - 1)
     if not contiguous.item():  # one host sync per mask, which every sliding layer of a forward shares
         return None
+    return first, last
+
+
+def _key_intervals_no_sync(allowed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Async GPU interval extraction without a host sync, for masks already known contiguous."""
+    first, last, _ = key_intervals_async(allowed)
     return first, last
 
 
@@ -146,15 +172,47 @@ def row_block_masks(attention_mask: torch.Tensor) -> list[BlockMask] | None:
     if masks is not None:
         return masks or None
     kv_len = attention_mask.shape[-1]
+    known_contiguous = bool(getattr(attention_mask, _KNOWN_CONTIGUOUS_ATTR, False)) and attention_mask.is_cuda
     masks = []
     for row in attention_mask.to(torch.bool):
-        intervals = key_intervals(row[0])
+        intervals = _key_intervals_no_sync(row[0]) if known_contiguous else key_intervals(row[0])
         if intervals is None:
             masks = []
             break
         masks.append(interval_block_mask(*intervals, kv_len))
     setattr(attention_mask, _BLOCK_MASKS_ATTR, masks)
     return masks or None
+
+
+def _wide_head_intervals(
+    attention_mask: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None] | None:
+    """Per-batch ``(q_first, q_last, kv_q_lo, kv_q_hi)`` int32 ``[B, Q]`` interval tensors for wide-head Triton
+    attention, cached on ``attention_mask`` and freed with it. Zero host syncs when the mask carries
+    ``_PACKED_INTERVALS_ATTR`` or ``_KNOWN_CONTIGUOUS_ATTR``."""
+    if hasattr(attention_mask, _WIDE_INTERVALS_ATTR):
+        return getattr(attention_mask, _WIDE_INTERVALS_ATTR)
+    packed = getattr(attention_mask, _PACKED_INTERVALS_ATTR, None)
+    if packed is not None:
+        doc_start, last, doc_end = packed
+        batch, seq = doc_start.shape
+        kv_q_lo = torch.arange(seq, device=doc_start.device, dtype=torch.int32).unsqueeze(0).expand(batch, seq).contiguous()
+        result = (doc_start, last, kv_q_lo, doc_end)
+        setattr(attention_mask, _WIDE_INTERVALS_ATTR, result)
+        return result
+    known_contiguous = bool(getattr(attention_mask, _KNOWN_CONTIGUOUS_ATTR, False)) and attention_mask.is_cuda
+    firsts, lasts = [], []
+    result = None
+    for row in attention_mask.to(torch.bool):
+        intervals = _key_intervals_no_sync(row[0]) if known_contiguous else key_intervals(row[0])
+        if intervals is None:
+            break
+        firsts.append(intervals[0])
+        lasts.append(intervals[1])
+    else:
+        result = (torch.stack(firsts).contiguous(), torch.stack(lasts).contiguous(), None, None)
+    setattr(attention_mask, _WIDE_INTERVALS_ATTR, result)
+    return result
 
 
 def causal_documents(attention_mask: torch.Tensor) -> tuple[torch.Tensor, int] | None:
@@ -441,6 +499,36 @@ def _varlen_serves(query: torch.Tensor, key: torch.Tensor, attention_mask: torch
     )
 
 
+def _fa3_sliding_fn():
+    """Return Hopper FlashAttention-3 dense kernel (``flash_attn_interface.flash_attn_func``) when available and
+    enabled, else ``None``. Supports ``head_dim<=256``, GQA, ``softmax_scale=1.0``, and ``window_size=(W-1, 0)``
+    in a single batched WGMMA+TMA launch across all batch rows."""
+    global _fa3_sliding_cached
+    if not env_flag("HALO_FA3_SLIDING", True):
+        return None
+    if _fa3_sliding_cached is False:
+        if is_hopper_gpu():
+            try:
+                _fa3_sliding_cached = flash_kernel("flash_attention_3", varlen=False)
+            except Exception:
+                _fa3_sliding_cached = None
+        else:
+            _fa3_sliding_cached = None
+    return _fa3_sliding_cached
+
+
+def _materialize_plain_sliding_mask(meta: tuple[int, int, int, int], device: torch.device) -> torch.Tensor:
+    """Lazy fallback materialization for a plain causal sliding-window sentinel mask."""
+    batch_size, q_len, kv_len, window = meta
+    q_pos = torch.arange(q_len, device=device)
+    kv_pos = torch.arange(kv_len, device=device)
+    mask = (kv_pos[None, :] <= q_pos[:, None]) & ((q_pos[:, None] - kv_pos[None, :]) < window)
+    out = mask[None, None].expand(batch_size, 1, q_len, kv_len).contiguous()
+    setattr(out, _KNOWN_CONTIGUOUS_ATTR, True)
+    setattr(out, _PLAIN_SLIDING_WINDOW_ATTR, window)
+    return out
+
+
 def flex_sliding_attention(
     module: torch.nn.Module,
     query: torch.Tensor,
@@ -455,6 +543,12 @@ def flex_sliding_attention(
 ) -> tuple[torch.Tensor, None]:
     """Mem-efficient-only causal global calls within the budget on matmul attention, masked causal calls on
     FlexAttention, wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``."""
+    sentinel_meta = getattr(attention_mask, _PLAIN_SLIDING_SENTINEL_ATTR, None) if attention_mask is not None else None
+    plain_window = (
+        sentinel_meta[3]
+        if sentinel_meta is not None
+        else (getattr(attention_mask, _PLAIN_SLIDING_WINDOW_ATTR, None) if attention_mask is not None else None)
+    )
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
     eligible = (
         query.is_cuda
@@ -464,6 +558,47 @@ def flex_sliding_attention(
         and getattr(module, "is_causal", False)
         and all(kwargs.get(name) is None for name in _SDPA_ONLY_KWARGS)
     )
+    scale = query.shape[-1] ** -0.5 if scaling is None else scaling
+
+    # Hopper FlashAttention-3 native sliding-window fast path (all 25 Gemma 4 sliding layers, head_dim<=256).
+    if (
+        eligible
+        and sliding_window is not None
+        and plain_window == sliding_window
+        and query.shape[-2] == key.shape[-2]
+        and query.shape[-1] <= FLASH_MAX_HEAD_DIM
+        and query.shape[-1] == value.shape[-1]
+        and (fa3_fn := _fa3_sliding_fn()) is not None
+    ):
+        q_c, k_c, v_c = to_autocast_dtype(query, key, value)
+        if q_c.dtype in (torch.bfloat16, torch.float16):
+            # Gemma 4 produces q/k/v via transpose(1,2) from [B, S, H, D], so transpose(1,2) is zero-copy contiguous.
+            q_bshd = q_c.transpose(1, 2)
+            k_bshd = k_c.transpose(1, 2)
+            v_bshd = v_c.transpose(1, 2)
+            if not q_bshd.is_contiguous():
+                q_bshd = q_bshd.contiguous()
+            if not k_bshd.is_contiguous():
+                k_bshd = k_bshd.contiguous()
+            if not v_bshd.is_contiguous():
+                v_bshd = v_bshd.contiguous()
+            out = fa3_fn(
+                q_bshd,
+                k_bshd,
+                v_bshd,
+                softmax_scale=scale,
+                causal=True,
+                window_size=(sliding_window - 1, 0),
+                deterministic=flash_attention_deterministic(),
+            )
+            if isinstance(out, tuple):
+                out = out[0]
+            return out, None
+
+    # If a sentinel mask was not consumed by FA3 (e.g., fp32, dropout, output_attentions), materialize lazily.
+    if sentinel_meta is not None:
+        attention_mask = _materialize_plain_sliding_mask(sentinel_meta, query.device)
+
     mem_efficient_only = (
         eligible
         and sliding_window is None
@@ -471,7 +606,30 @@ def flex_sliding_attention(
         # SDPA would run this head on its mem-efficient kernel alone.
         and (query.shape[-1] > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled())
     )
-    scale = query.shape[-1] ** -0.5 if scaling is None else scaling
+    if mem_efficient_only and env_flag("HALO_WIDE_HEAD_TRITON", True):
+        q_c, k_c, v_c = to_autocast_dtype(query, key, value)
+        if wide_head_supported(q_c, k_c, v_c):
+            if attention_mask is None:
+                causal = module.is_causal if is_causal is None else is_causal
+                return wide_head_attention(q_c, k_c, v_c, scaling=scale, is_causal=causal), None
+            if attention_mask.shape == (q_c.shape[0], 1, q_c.shape[-2], k_c.shape[-2]):
+                intervals = _wide_head_intervals(attention_mask)
+                if intervals is not None:
+                    q_first, q_last, kv_q_lo, kv_q_hi = intervals
+                    return (
+                        wide_head_attention(
+                            q_c,
+                            k_c,
+                            v_c,
+                            q_first=q_first,
+                            q_last=q_last,
+                            kv_q_lo=kv_q_lo,
+                            kv_q_hi=kv_q_hi,
+                            scaling=scale,
+                            is_causal=False,
+                        ),
+                        None,
+                    )
     if (
         mem_efficient_only
         and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
@@ -491,10 +649,86 @@ def flex_sliding_attention(
     )
 
 
+def _is_unpadded_2d_mask(attention_mask: torch.Tensor | None, kv_length: int, kv_offset: int) -> bool:
+    """True when ``attention_mask`` is None or an all-nonzero 2D mask covering ``kv_length``."""
+    if attention_mask is None:
+        return True
+    if not isinstance(attention_mask, torch.Tensor) or attention_mask.ndim != 2:
+        return False
+    if kv_offset != 0 or attention_mask.shape[-1] < kv_length:
+        return False
+    if torch.compiler.is_compiling():
+        return False
+    view = attention_mask[:, :kv_length]
+    return bool((view.bool().sum() == view.numel()).item())
+
+
+def _flex_sliding_sdpa_mask(*args, **kwargs):
+    """Thin wrapper over transformers' ``sdpa_mask`` that:
+    1. On Hopper with FA3 available, returns a zero-overhead sentinel for plain causal sliding-window masks
+       (both ``attention_mask=None`` and all-ones 2D ``attention_mask`` as passed by SFT collators),
+       avoiding allocating a [B, 1, S, S] boolean mask — up to 1.0 GiB at 32k — and routing all 25 sliding
+       layers directly to Hopper FlashAttention-3.
+    2. Tags verified-unpadded causal/sliding masks with ``_KNOWN_CONTIGUOUS_ATTR`` to eliminate per-row
+       ``.item()`` host syncs in ``row_block_masks`` / ``_wide_head_intervals``."""
+    local_size = kwargs.get("local_size")
+    device = kwargs.get("device")
+    dtype = kwargs.get("dtype")
+    config = kwargs.get("config")
+    q_length = kwargs.get("q_length")
+    kv_length = kwargs.get("kv_length")
+    batch_size = kwargs.get("batch_size")
+    q_offset = kwargs.get("q_offset", 0)
+    kv_offset = kwargs.get("kv_offset", 0)
+    allow_skip = kwargs.get("allow_is_causal_skip", False) is True
+    use_vmap = bool(kwargs.get("use_vmap", False))
+    raw_mask = kwargs.get("attention_mask")
+
+    plain_shape_ok = (
+        allow_skip
+        and not use_vmap
+        and q_offset == 0
+        and kv_offset == 0
+        and isinstance(q_length, int)
+        and q_length == kv_length
+        and isinstance(batch_size, int)
+        and device is not None
+        and torch.device(device).type == "cuda"
+    )
+    no_padding = plain_shape_ok and _is_unpadded_2d_mask(raw_mask, kv_length, kv_offset)
+    is_plain_sliding = local_size is not None and no_padding
+    if (
+        is_plain_sliding
+        and dtype in (torch.bfloat16, torch.float16)
+        and _fa3_sliding_fn() is not None
+        and getattr(config, "num_kv_shared_layers", 0) == 0
+        and getattr(config, "attention_dropout", 0.0) == 0.0
+        and getattr(config, "head_dim", 0) <= FLASH_MAX_HEAD_DIM
+    ):
+        sentinel = torch.empty((0,), dtype=torch.bool, device=device)
+        setattr(sentinel, _PLAIN_SLIDING_SENTINEL_ATTR, (batch_size, q_length, kv_length, int(local_size)))
+        return sentinel
+
+    mask = sdpa_mask(*args, **kwargs)
+    if (
+        isinstance(mask, torch.Tensor)
+        and mask.is_cuda
+        and mask.dtype == torch.bool
+        and mask.ndim == 4
+        and mask.shape[1] == 1
+        and no_padding
+    ):
+        setattr(mask, _KNOWN_CONTIGUOUS_ATTR, True)
+        if is_plain_sliding:
+            setattr(mask, _PLAIN_SLIDING_WINDOW_ATTR, int(local_size))
+    return mask
+
+
 def register_flex_sliding_attention() -> str:
+    install_gemma4_runtime_optimizations()
     if SDPA_FLEX_SLIDING not in ALL_ATTENTION_FUNCTIONS:
         ALL_ATTENTION_FUNCTIONS.register(SDPA_FLEX_SLIDING, flex_sliding_attention)
-        ALL_MASK_ATTENTION_FUNCTIONS.register(SDPA_FLEX_SLIDING, sdpa_mask)
+        ALL_MASK_ATTENTION_FUNCTIONS.register(SDPA_FLEX_SLIDING, _flex_sliding_sdpa_mask)
         logger.info(
             f"Registered attention '{SDPA_FLEX_SLIDING}': masked causal layers (sliding windows, packed "
             "documents) on compiled block-sparse FlexAttention, mem-efficient-only global layers on matmul "

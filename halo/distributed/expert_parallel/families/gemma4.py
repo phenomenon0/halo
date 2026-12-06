@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.kernels.gemma4_fused_head import install_gemma4_runtime_optimizations
 from halo.models.moe.family_specs import GEMMA4
 
 
@@ -25,7 +26,9 @@ class EPGemma4MoELayer(EPMoELayerBase):
         return layer
 
     def _adopt_routing(self, original_layer: nn.Module) -> None:
-        """No-op: the sibling ``Gemma4TextRouter`` passes the routing decision in already made."""
+        """No-op for routing (sibling ``Gemma4TextRouter`` passes routing in); also ensures Gemma 4 runtime
+        optimizations (fused softcap head, fused RoPE, parallel MLP/EP overlap) are installed after model load."""
+        install_gemma4_runtime_optimizations()
 
     def forward(  # type: ignore[override]
         self,
