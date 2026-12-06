@@ -110,7 +110,11 @@ class WeightSyncGroup(UpdateStream):
             )
         )
 
+    def _prestage_chunk(self, chunk: list[tuple[str, torch.Tensor]]) -> bool:
+        return self.leader._prestage_chunk(chunk)
+
     def abort_weight_update(self) -> None:
+        self._abort_pending_flush(CLEANUP_TIMEOUT_S)
         self.drain_param_buffer()
         if not self._update_open:
             return

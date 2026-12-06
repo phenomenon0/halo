@@ -12,9 +12,12 @@ import threading
 from collections.abc import Callable
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from torch.utils._pytree import tree_leaves
 from transformers.modeling_layers import GradientCheckpointingLayer
+
+from halo.env import env_flag
 
 logger = logging.getLogger(__name__)
 
@@ -155,6 +158,7 @@ def _scoped_enable(model: nn.Module, enable: Callable, kwargs_name: str) -> Call
         kwargs, every_n_layers, offload = _split_enable_kwargs(checkpointing_kwargs, every_n_layers, offload)
         result = enable(**{kwargs_name: kwargs}, every_n_layers=every_n_layers, offload=offload, **named)
         install_recompute_scopes(model)
+        _install_gptoss_sac(model, every_n_layers=every_n_layers, offload=offload)
         return result
 
     enable_with_scopes._ep_scoped = True
@@ -196,6 +200,7 @@ def enable_scoped_gradient_checkpointing(model: nn.Module, *, gradient_checkpoin
             f"run would issue a second DeepEP dispatch inside backward and corrupt every gradient."
         )
     _rescope_on_reenable(model)
+    _install_gptoss_sac(model, every_n_layers=every_n_layers, offload=offload)
     logger.info(
         f"Gradient checkpointing enabled on {scoped} modules (kwargs={kwargs}, every_n_layers={every_n_layers})"
     )
@@ -250,12 +255,106 @@ def _with_gradient_carrying_input(layer: GradientCheckpointingLayer, args: tuple
     )
 
 
+# Conservative per-token-per-layer extra activation cost for uncheckpointed GptOssDecoderLayer (hidden=2880),
+# accounting for ~2x real-text MoE routing skew on the busiest EP rank (~260 KiB measured -> 300 KiB budget).
+_GPTOSS_SAC_BYTES_PER_TOK_LAYER = 300 * 1024
+_GPTOSS_SAC_VRAM_FRACTION = 0.75
+_GPTOSS_SAC_VRAM_RESERVE_BYTES = 28 * (1024**3)
+_GPTOSS_SAC_MIN_LAYERS = 8
+_GPTOSS_SAC_MIN_HIDDEN = 1024
+
+
+def _is_gptoss_decoder_layer(module: nn.Module) -> bool:
+    """True for ``GptOssDecoderLayer`` and its FSDP2 dynamic subclass ``FSDPGptOssDecoderLayer``."""
+    return any(cls.__name__ == "GptOssDecoderLayer" for cls in type(module).__mro__)
+
+
+def compute_gptoss_sac_skip_layers(
+    num_layers: int,
+    hidden_size: int,
+    max_tokens: int,
+    max_mem_bytes: int,
+    min_total_bytes: int,
+) -> int:
+    """Pure deterministic count of leading ``GptOssDecoderLayer``s that safely skip activation checkpointing."""
+    if num_layers <= 0 or hidden_size <= 0 or max_tokens <= 0 or min_total_bytes <= 0:
+        return 0
+    ceiling = min(
+        int(min_total_bytes * _GPTOSS_SAC_VRAM_FRACTION),
+        max(0, min_total_bytes - _GPTOSS_SAC_VRAM_RESERVE_BYTES),
+    )
+    headroom = ceiling - max_mem_bytes
+    if headroom <= 0:
+        return 0
+    bytes_per_tok_layer = max(1, int(_GPTOSS_SAC_BYTES_PER_TOK_LAYER * (hidden_size / 2880.0)))
+    per_layer_bytes = max_tokens * bytes_per_tok_layer
+    return max(0, min(num_layers, headroom // per_layer_bytes))
+
+
+def _install_gptoss_sac(model: nn.Module, *, every_n_layers: int = 1, offload: bool = False) -> int:
+    """Attach deterministic cross-rank memory-guarded SAC state to full-scale non-PP ``GptOssDecoderLayer`` stacks."""
+    if not env_flag("HALO_GPTOSS_SAC", True) or offload or every_n_layers != 1:
+        return 0
+    layers = [m for m in model.modules() if _is_gptoss_decoder_layer(m)]
+    if len(layers) < _GPTOSS_SAC_MIN_LAYERS:
+        return 0
+    hidden_size = int(getattr(layers[0], "hidden_size", 0) or 0)
+    if hidden_size < _GPTOSS_SAC_MIN_HIDDEN:
+        return 0
+    # Skip under Pipeline Parallelism (partial layer stack on this rank) so no cross-stage collective can deadlock.
+    attn_cfg = getattr(getattr(layers[0], "self_attn", None), "config", None)
+    cfg_layers = getattr(attn_cfg, "num_hidden_layers", None)
+    if cfg_layers is not None and len(layers) != int(cfg_layers):
+        return 0
+    state = {"num_layers": len(layers), "hidden_size": hidden_size, "n_skip": 0}
+    for idx, layer in enumerate(layers):
+        layer._gptoss_sac_state = state
+        layer._gptoss_sac_idx = idx
+    return len(layers)
+
+
+def _maybe_skip_gptoss_sac(layer: GradientCheckpointingLayer, args: tuple, kwargs: dict) -> bool:
+    """Decide whether ``layer`` skips checkpointing on this forward, synchronized identically across all ranks."""
+    state = getattr(layer, "_gptoss_sac_state", None)
+    if state is None:
+        return False
+    if kwargs.get("use_cache") or kwargs.get("cache") is not None or kwargs.get("layer_past") is not None:
+        return False
+    hidden_states = args[0] if args and isinstance(args[0], torch.Tensor) else kwargs.get("hidden_states")
+    if not isinstance(hidden_states, torch.Tensor) or not hidden_states.is_cuda:
+        return False
+    idx = getattr(layer, "_gptoss_sac_idx", -1)
+    if idx == 0:
+        num_tokens = int(hidden_states.numel() // max(1, hidden_states.shape[-1]))
+        device = hidden_states.device
+        mem_alloc = int(torch.cuda.memory_allocated(device))
+        total_vram = int(torch.cuda.get_device_properties(device).total_memory)
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            stats = torch.tensor([num_tokens, mem_alloc, -total_vram], dtype=torch.int64, device=device)
+            dist.all_reduce(stats, op=dist.ReduceOp.MAX)
+            max_tokens = int(stats[0].item())
+            max_mem = int(stats[1].item())
+            min_total = -int(stats[2].item())
+        else:
+            max_tokens, max_mem, min_total = num_tokens, mem_alloc, total_vram
+        state["n_skip"] = compute_gptoss_sac_skip_layers(
+            state["num_layers"], state["hidden_size"], max_tokens, max_mem, min_total
+        )
+    return 0 <= idx < state["n_skip"]
+
+
 _stock_layer_call = GradientCheckpointingLayer.__call__
 
 
 @functools.wraps(_stock_layer_call)
 def _call_with_gradient_carrying_input(self, *args, **kwargs):
     if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+        if _maybe_skip_gptoss_sac(self, args, kwargs):
+            self.gradient_checkpointing = False
+            try:
+                return _stock_layer_call(self, *args, **kwargs)
+            finally:
+                self.gradient_checkpointing = True
         args, kwargs = _with_gradient_carrying_input(self, args, kwargs)
     return _stock_layer_call(self, *args, **kwargs)
 

@@ -18,6 +18,7 @@ from halo.distributed.fsdp import (
 from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
+from halo.env import env_flag
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
 from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
@@ -144,6 +145,31 @@ class GradientSyncMixin:
             lambda: getattr(self, "_qlora_grad_sync", False),
             self._sync_qlora_grads,
         )
+        if hasattr(self, "_enable_coalesced_router_grad_sync"):
+            self._enable_coalesced_router_grad_sync()
+
+    def _enable_coalesced_router_grad_sync(self) -> bool:
+        """Opt single-EP-group layers out of per-layer in-backward router all-reduces and coalesce them into one
+        bucketed post-backward reduce inside :meth:`_run_deferred_grad_sweep`. Controlled by
+        ``HALO_COALESCE_ROUTER_GRAD_SYNC`` (default on)."""
+        ep_cfg = getattr(self, "_ep_config", None)
+        if (
+            not env_flag("HALO_COALESCE_ROUTER_GRAD_SYNC", True)
+            or ep_cfg is None
+            or not hasattr(self, "_ep_layers")
+            or getattr(ep_cfg, "sweep_reduces_across_replicas", True)
+            or not getattr(ep_cfg, "runs_post_backward_sweep", False)
+            or not getattr(ep_cfg, "uses_backward_grad_hooks", False)
+            or not getattr(ep_cfg, "has_grad_sync_peers", False)
+        ):
+            return False
+        layers = self._ep_layers()
+        if not layers:
+            return False
+        for layer in layers:
+            layer._coalesce_dp_average_in_sweep = True
+        self._coalesced_router_grad_sync = True
+        return True
 
     def _sync_qlora_grads(self) -> None:
         """DP-average every trainable grad once per optimizer step, over the membership :func:`agree_grad_presence`
@@ -176,12 +202,26 @@ class GradientSyncMixin:
         fp32 = ep_cfg.fp32_grad_reduce
 
         if not ep_cfg.sweep_reduces_across_replicas:
-            # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
-            # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
-            # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
-            # grads train with.
+            # One EP group: the combine already summed every rank's tokens, so the experts take only the divide,
+            # with no collective. Per-tensor div_, whose CUDA kernel multiplies by the reciprocal unlike
+            # _foreach_div_'s true divide, is the rounding single-group expert grads train with.
             for grad in (param.grad for param in expert_params if param.grad is not None):
                 grad.div_(expert_divisor)
+            if getattr(self, "_coalesced_router_grad_sync", False):
+                dp_params = [
+                    param
+                    for layer in self._ep_layers()
+                    for _, param in layer._dp_averaged_named_params()
+                    if param.requires_grad
+                ]
+                dp_grads = [p.grad for p in agree_grad_presence(dp_params, ep_cfg.dp_scope_group)]
+                reduce_grads_bucketed(
+                    dp_grads,
+                    op=dist.ReduceOp.SUM,
+                    divisor=ep_cfg.stage_world_size,
+                    group=ep_cfg.dp_scope_group,
+                    fp32=fp32,
+                )
             return
 
         if replica_group is not None:

@@ -7,9 +7,14 @@ from collections.abc import Iterable
 
 import torch
 
+from halo.env import env_flag
 from halo.weight_sync.chunking import declared_co_load_groups, split_co_loaded
+from halo.weight_sync.clients.server_calls import AsyncCall
 
 logger = logging.getLogger(__name__)
+
+# Overlap chunk k's NCCL broadcast + HTTP reply wait with trainer EP gather of chunk k+1 (strict FIFO wire order).
+_ASYNC_BROADCAST = env_flag("HALO_WEIGHT_SYNC_ASYNC_BROADCAST", True)
 
 
 class UpdateStream(ABC):
@@ -95,15 +100,55 @@ class UpdateStream(ABC):
         if self._snapshot_event is not None:
             self._snapshot_event.synchronize()
 
+    def _drain_pending_flush(self) -> None:
+        """Wait for the previous in-flight background chunk flush (if any), propagating any error."""
+        pending, self._pending_flush = self._pending_flush, None
+        if pending is not None:
+            pending.wait(timeout=None)
+
+    def _abort_pending_flush(self, grace_s: float) -> None:
+        """Best-effort join of an in-flight background chunk flush during abort; never raises."""
+        pending, self._pending_flush = self._pending_flush, None
+        if pending is not None:
+            pending.join(grace_s)
+
+    def _prestage_chunk(self, chunk: list[tuple[str, torch.Tensor]]) -> bool:
+        """Pre-stage ``chunk`` into a free double-buffered stager slot while the previous chunk broadcasts.
+        Returns True when ``chunk`` was staged with GPU-side stream ordering (no host sync needed)."""
+        return False
+
+    def _can_async_flush(self, chunk: list[tuple[str, torch.Tensor]]) -> bool:
+        """Overlap background broadcast on CUDA chunks (CPU tests remain synchronous for deterministic residency)."""
+        return bool(chunk) and (chunk[0][1].is_cuda or bool(getattr(self, "_force_async_flush", False)))
+
     def flush_chunk(self) -> None:
-        """Send what is buffered as one chunk into the open update; an incomplete co-load group stays buffered."""
+        """Send what is buffered as one chunk into the open update; an incomplete co-load group stays buffered.
+        Chunk 0 runs synchronously to preserve ``can_replay_sync`` semantics; subsequent CUDA chunks pre-stage into
+        the free arena slot before draining the previous background broadcast, overlapping gather, staging, and
+        broadcast+HTTP in strict FIFO wire order."""
         chunk, held = split_co_loaded(self._param_buffer, self._co_load_groups)
         if not chunk:
             return
-        # Completed before the quiesce, so a sticky CUDA error here leaves the engine serving.
-        self.complete_snapshots()
-        self._open_update()
-        self._transmit_chunk(chunk)
+        use_async = self._update_open and _ASYNC_BROADCAST and self._chunks_sent > 0 and self._can_async_flush(chunk)
+        if use_async:
+            prestaged = self._prestage_chunk(chunk)
+            self._drain_pending_flush()
+            if not prestaged:
+                self.complete_snapshots()
+            device = chunk[0][1].device if chunk[0][1].is_cuda else None
+
+            def _run_bg(c=chunk, dev=device):
+                if dev is not None:
+                    torch.cuda.set_device(dev)
+                self._transmit_chunk(c)
+
+            self._pending_flush = AsyncCall(_run_bg, name="weight-sync background chunk flush")
+        else:
+            self._drain_pending_flush()
+            # Completed before the quiesce, so a sticky CUDA error here leaves the engine serving.
+            self.complete_snapshots()
+            self._open_update()
+            self._transmit_chunk(chunk)
         # Dropped only once on the wire, as a replayable failed chunk is re-sent by the reconnect path.
         self._param_buffer = held
         self._buffered_bytes = sum(snapshot.nbytes for _, snapshot in held)
@@ -134,6 +179,7 @@ class UpdateStream(ABC):
         # Non-zero means the engine is partly rewritten.
         self._chunks_sent = 0
         self._snapshot_event: torch.cuda.Event | None = None
+        self._pending_flush: AsyncCall | None = None
 
     def _open_update(self) -> None:
         if self._update_open:
@@ -172,6 +218,9 @@ class UpdateStream(ABC):
                 # Dropping the tail after earlier chunks landed leaves a mixed model, as a failed chunk does.
                 self._mark_unusable()
         try:
+            if tail and self._pending_flush is not None:
+                self._prestage_chunk(tail)
+            self._drain_pending_flush()
             self._finish_engine_update(tail)
         except BaseException:
             # A close that failed after chunks landed leaves the reload unfinished: the pause stays, as for a failed

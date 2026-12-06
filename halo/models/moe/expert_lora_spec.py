@@ -8,6 +8,7 @@ import torch
 # The ``lora_target_modules`` vocabulary derives from this; a family adding a weight root is CI-guarded into it.
 LORA_PROJECTION_COVERAGE: dict[str, frozenset[str]] = {
     "gate_up_proj": frozenset({"gate", "up"}),
+    "gate_up_proj_gmm": frozenset({"gate", "up"}),
     "gate_proj": frozenset({"gate"}),
     "up_proj": frozenset({"up"}),
     "down_proj": frozenset({"down"}),

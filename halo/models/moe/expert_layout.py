@@ -9,6 +9,13 @@ from dataclasses import dataclass
 
 import torch
 
+try:
+    import triton
+    import triton.language as tl
+except ImportError:  # pragma: no cover - CPU-only environments without triton
+    triton = None
+    tl = None
+
 # Fused 3-D expert tensor names (dim 0 = expert) as an HF checkpoint spells them, longest first so a suffix
 # matcher never reads a ``_bias`` name as its weight. ``up_proj`` is a gateless expert's bank.
 HF_FUSED_EXPERT_KEYS: tuple[str, ...] = ("gate_up_proj_bias", "down_proj_bias", "gate_up_proj", "down_proj", "up_proj")
@@ -25,6 +32,8 @@ GLU_PROJECTIONS: tuple[str, ...] = ("gate_up_proj", "gate_proj", "up_proj", "dow
 INTERLEAVED_GLU_ROOTS: tuple[str, ...] = (
     *GLU_PROJECTIONS,
     "gate_up_proj_bias",
+    "gate_up_proj_gmm",
+    "gate_up_proj_gmm_bias",
     "gate_proj_gmm",
     "up_proj_gmm",
     "gate_proj_gmm_bias",
@@ -76,9 +85,76 @@ class ExpertLayout:
             )
 
 
+_INTERLEAVE_BLOCK_M = 512
+
+
+if triton is not None:
+
+    @triton.jit(do_not_specialize=["n_rows"])
+    def _interleave_gate_up_kernel(
+        gate_ptr,
+        up_ptr,
+        out_ptr,
+        n_rows,
+        width,
+        stride_g,
+        stride_u,
+        stride_o,
+        BLOCK_M: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        col_block = tl.program_id(1).to(tl.int64) * BLOCK_M
+        offs = col_block + tl.arange(0, BLOCK_M)
+        mask = offs < width
+        g = tl.load(gate_ptr + row * stride_g + offs, mask=mask)
+        u = tl.load(up_ptr + row * stride_u + offs, mask=mask)
+        inter = tl.interleave(g, u)
+        out_offs = (col_block * 2) + tl.arange(0, 2 * BLOCK_M)
+        tl.store(out_ptr + row * stride_o + out_offs, inter, mask=out_offs < (2 * width))
+
+
+def _as_2d_unit_last_stride(t: torch.Tensor) -> tuple[torch.Tensor, int] | None:
+    """View a tensor whose leading dims are contiguous over a constant row stride as ``(rows, width)``."""
+    if t.ndim < 1 or t.stride(-1) != 1:
+        return None
+    if t.ndim == 1:
+        return t.unsqueeze(0), t.shape[0]
+    row_stride = t.stride(-2)
+    expected = row_stride * t.shape[-2]
+    for dim in range(t.ndim - 3, -1, -1):
+        if t.shape[dim] > 1 and t.stride(dim) != expected:
+            return None
+        expected *= t.shape[dim]
+    return t, row_stride
+
+
 def interleave_gate_up(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-    """``[g0, u0, g1, u1, ...]`` along the last axis, for weights ``[E, H, M]`` and biases ``[E, M]`` alike."""
-    interleaved = torch.empty(*gate.shape[:-1], 2 * gate.shape[-1], device=gate.device, dtype=gate.dtype)
+    """``[g0, u0, g1, u1, ...]`` along the last axis, for weights ``[E, H, M]`` and biases ``[E, M]`` alike.
+    Uses a single-pass coalesced Triton kernel on CUDA (bit-exact with strided slice assignment, zero-copy on
+    ``.chunk(2, dim=-1)`` views)."""
+    width = gate.shape[-1]
+    interleaved = torch.empty(*gate.shape[:-1], 2 * width, device=gate.device, dtype=gate.dtype)
+    if interleaved.numel() == 0:
+        return interleaved
+    if triton is not None and gate.is_cuda and up.is_cuda and gate.dtype == up.dtype:
+        g_info = _as_2d_unit_last_stride(gate)
+        u_info = _as_2d_unit_last_stride(up)
+        if g_info is not None and u_info is not None:
+            n_rows = gate.numel() // width
+            grid = (n_rows, triton.cdiv(width, _INTERLEAVE_BLOCK_M))
+            _interleave_gate_up_kernel[grid](
+                gate,
+                up,
+                interleaved,
+                n_rows,
+                width,
+                g_info[1],
+                u_info[1],
+                2 * width,
+                BLOCK_M=_INTERLEAVE_BLOCK_M,
+                num_warps=4,
+            )
+            return interleaved
     interleaved[..., ::2] = gate
     interleaved[..., 1::2] = up
     return interleaved
@@ -93,9 +169,9 @@ def to_w13_w2_expert_adapter(attr: str, side: str, tensor: torch.Tensor) -> tupl
     as the per-expert adapter on a w13/w2 checkpoint's expert weight, ``[E, r, in]`` / ``[E, out, r]``: the weight's
     name, ``w13_weight`` for ``gate_up_proj`` and ``w2_weight`` for ``down_proj``, and the tensor. The B rows of
     ``w13_weight`` alternate gate and up, as the checkpoint's w13 rows do."""
-    if attr == "gate_up_proj" and side == "B":
+    if attr in ("gate_up_proj", "gate_up_proj_gmm") and side == "B":
         tensor = interleave_gate_up(*tensor.chunk(2, dim=-1))
-    return ("w13_weight" if attr == "gate_up_proj" else "w2_weight"), tensor.transpose(1, 2).contiguous()
+    return ("w13_weight" if attr in ("gate_up_proj", "gate_up_proj_gmm") else "w2_weight"), tensor.transpose(1, 2).contiguous()
 
 
 def iter_per_expert_split(banks: Sequence[tuple[torch.Tensor, tuple[str, ...]]]) -> Iterator[tuple[str, torch.Tensor]]:
@@ -140,15 +216,23 @@ def to_hub_expert_tensors(
         return _per_expert_linear_weights(banks, prefix, device)
 
     if layout.kind is ExpertLayoutKind.INTERLEAVED_GLU:
-        gate = next((name for name in ("gate_proj_gmm", "gate_proj") if name in tensors), None)
-        if gate is None:
-            gate_up, gate_up_bias = tensors["gate_up_proj"], tensors.get("gate_up_proj_bias")
+        if "gate_up_proj_gmm" in tensors:
+            gate_up = interleave_gate_up(*tensors["gate_up_proj_gmm"].chunk(2, dim=-1))
+            gate_up_bias = (
+                interleave_gate_up(*tensors["gate_up_proj_gmm_bias"].chunk(2, dim=-1))
+                if "gate_up_proj_gmm_bias" in tensors
+                else None
+            )
         else:
-            up = gate.replace("gate", "up", 1)
-            gate_up = interleave_gate_up(tensors[gate], tensors[up])
-            gate_up_bias = None
-            if f"{gate}_bias" in tensors:
-                gate_up_bias = interleave_gate_up(tensors[f"{gate}_bias"], tensors[f"{up}_bias"])
+            gate = next((name for name in ("gate_proj_gmm", "gate_proj") if name in tensors), None)
+            if gate is None:
+                gate_up, gate_up_bias = tensors["gate_up_proj"], tensors.get("gate_up_proj_bias")
+            else:
+                up = gate.replace("gate", "up", 1)
+                gate_up = interleave_gate_up(tensors[gate], tensors[up])
+                gate_up_bias = None
+                if f"{gate}_bias" in tensors:
+                    gate_up_bias = interleave_gate_up(tensors[f"{gate}_bias"], tensors[f"{up}_bias"])
         down = tensors["down_proj"]
     else:
         # Concatenating the transposed halves builds the [E, 2M, H] bank in one allocation.

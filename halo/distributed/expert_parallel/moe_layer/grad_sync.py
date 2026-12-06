@@ -19,12 +19,15 @@ def should_sync_gradients() -> bool:
     return GradientState().sync_gradients
 
 
-def build_dp_average_grad_hook(ep_config: EPConfig) -> Callable[[torch.Tensor], None]:
+def build_dp_average_grad_hook(ep_config: EPConfig, *, layer=None) -> Callable[[torch.Tensor], None]:
     """Router-param hook: ``all_reduce(SUM)`` over the DP-scope group (under PP this stage's rank block),
-    divided by its size ``stage_world_size``."""
+    divided by its size ``stage_world_size``. Yields when the trainer opts this layer into the coalesced
+    post-backward sweep (replacing per-layer blocking in-backward all-reduces with one bucketed reduce)."""
     divisor, group, fp32 = ep_config.stage_world_size, ep_config.dp_scope_group, ep_config.fp32_grad_reduce
 
     def router_grad_hook(param):
+        if layer is not None and getattr(layer, "_coalesce_dp_average_in_sweep", False):
+            return
         if param.grad is not None and should_sync_gradients():
             reduce_grad(param.grad, op=dist.ReduceOp.SUM, divisor=divisor, group=group, fp32=fp32)
 
@@ -60,7 +63,7 @@ class EPGradSyncMixin:
         # sweep owns every cross-replica topology and PP rank block: a hook would double-sync or race it.
         if not (self.ep_config.uses_backward_grad_hooks and self.ep_config.has_grad_sync_peers):
             return 0
-        dp_hook = build_dp_average_grad_hook(self.ep_config)
+        dp_hook = build_dp_average_grad_hook(self.ep_config, layer=self)
         trainable = [param for _, param in self._dp_averaged_named_params() if param.requires_grad]
         for param in trainable:
             self._grad_sync_hooks.append(param.register_post_accumulate_grad_hook(dp_hook))

@@ -12,6 +12,7 @@ import torch
 from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 from transformers import AutoConfig
 
+from halo.env import env_flag
 from halo.kernels.jit_cache import pin_liger_impls
 from halo.model_loading.liger.applier import LigerApplier, build_liger_appliers
 from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
@@ -256,8 +257,26 @@ def warn_if_flce_unreachable(model_config: AutoConfig, trainer_name: str) -> Non
         )
 
 
+# Large-vocab delegating families whose logits plane (e.g. gpt_oss vocab=201,088 -> ~16-80 GiB) binds memory
+# and throughput. Applied at dispatch resolution so LIGER_FAMILY_SPECS and LigerApplier signatures remain invariant.
+_LARGE_VOCAB_FLCE_OVERRIDES: dict[str, dict[str, bool]] = {
+    "gpt_oss": {"cross_entropy": False, "fused_linear_cross_entropy": True},
+}
+
+
+def _large_vocab_flce_override(model_type: str) -> dict[str, bool]:
+    if model_type == "gpt_oss" and env_flag("HALO_GPTOSS_FLCE_DEFAULT", True):
+        return _LARGE_VOCAB_FLCE_OVERRIDES["gpt_oss"]
+    return {}
+
+
 def _layered_liger_config(model_type: str, user_overrides: dict) -> dict:
-    return {**_LIGER_DEFAULTS, **_PER_MODEL_DEFAULTS.get(model_type, {}), **user_overrides}
+    return {
+        **_LIGER_DEFAULTS,
+        **_PER_MODEL_DEFAULTS.get(model_type, {}),
+        **_large_vocab_flce_override(model_type),
+        **user_overrides,
+    }
 
 
 def _resolves_fused_loss(model_type: str | None, fallback_type: str | None, user_overrides: dict) -> bool:
@@ -297,7 +316,15 @@ def _build_liger_config(
         config["cross_entropy"] = user_overrides.get("cross_entropy", True)
 
     # CE and FLCE are mutually exclusive (FLCE fuses the lm_head projection into the loss) and every
-    # applier asserts on the pair. Only CE is a toolkit default, so the default yields to explicit FLCE.
+    # applier asserts on the pair. Only CE is a toolkit default, so the default yields to explicit FLCE,
+    # and a dispatch-level large-vocab FLCE default yields when the user explicitly requests cross_entropy.
+    if (
+        not flce_requested
+        and user_overrides.get("cross_entropy")
+        and "fused_linear_cross_entropy" not in user_overrides
+        and config.get("fused_linear_cross_entropy")
+    ):
+        config["fused_linear_cross_entropy"] = False
     if flce_requested and {"cross_entropy", "fused_linear_cross_entropy"} <= valid_params:
         if user_overrides.get("cross_entropy"):
             raise ValueError(
@@ -391,6 +418,13 @@ def _run_resolved_applier(
     if is_global_main_process():
         logger.info(f"Applying Liger Kernel for {model_type}: {filtered_config}")
     apply_fn(**call_config)
+    if model_type == "gpt_oss":
+        try:
+            from halo.kernels.moe_permute import install_fused_gptoss_aux_loss
+
+            install_fused_gptoss_aux_loss()
+        except Exception:
+            pass
     if torch.nn.LayerNorm is not torch.nn.modules.normalization.LayerNorm:
         raise RuntimeError(
             f"The Liger applier for {model_type} rebound torch.nn.LayerNorm to {torch.nn.LayerNorm.__name__} for "

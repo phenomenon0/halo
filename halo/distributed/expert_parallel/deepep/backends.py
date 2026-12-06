@@ -15,6 +15,13 @@ from typing import TYPE_CHECKING, Self, get_args
 import torch
 import torch.distributed as dist
 
+try:
+    import triton
+    import triton.language as tl
+except ImportError:  # pragma: no cover - CPU-only environments without triton
+    triton = None
+    tl = None
+
 from halo.distributed.expert_parallel.config import EPBufferBackend
 from halo.distributed.expert_parallel.deepep.capacity import (
     arena_capacity,
@@ -263,6 +270,66 @@ class DeepEPBackend(ABC):
             arena.release(free_buffer=free_buffer)
 
 
+_PAD_BLOCK_H = 512
+
+if triton is not None:
+
+    @triton.jit(do_not_specialize=["n_rows"])
+    def _pad_hidden_kernel(
+        src_ptr,
+        dst_ptr,
+        n_rows,
+        hidden,
+        padded_hidden,
+        stride_src,
+        BLOCK_H: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.program_id(1).to(tl.int64) * BLOCK_H + tl.arange(0, BLOCK_H)
+        dst_mask = cols < padded_hidden
+        src_mask = cols < hidden
+        vals = tl.load(src_ptr + row * stride_src + cols, mask=src_mask, other=0.0)
+        tl.store(dst_ptr + row * padded_hidden + cols, vals, mask=dst_mask)
+
+
+def _as_2d_row_stride(t: torch.Tensor) -> int | None:
+    """Row stride when leading dims are contiguous with unit last stride, else None."""
+    if t.ndim < 1 or t.stride(-1) != 1:
+        return None
+    if t.ndim == 1:
+        return t.shape[0]
+    row_stride = t.stride(-2)
+    expected = row_stride * t.shape[-2]
+    for dim in range(t.ndim - 3, -1, -1):
+        if t.shape[dim] > 1 and t.stride(dim) != expected:
+            return None
+        expected *= t.shape[dim]
+    return row_stride
+
+
+def _triton_pad_hidden(t: torch.Tensor, hidden: int, padded_hidden: int) -> torch.Tensor:
+    out = t.new_empty((*t.shape[:-1], padded_hidden))
+    if out.numel() == 0:
+        return out
+    row_stride = _as_2d_row_stride(t)
+    if row_stride is None:
+        t = t.contiguous()
+        row_stride = hidden
+    n_rows = t.numel() // hidden
+    grid = (n_rows, triton.cdiv(padded_hidden, _PAD_BLOCK_H))
+    _pad_hidden_kernel[grid](
+        t,
+        out,
+        n_rows,
+        hidden,
+        padded_hidden,
+        row_stride,
+        BLOCK_H=_PAD_BLOCK_H,
+        num_warps=4,
+    )
+    return out
+
+
 class _ElasticBackend(DeepEPBackend):
     """DeepEP V2 ``ElasticBuffer``, the default: grow-only sizing, hidden zero-padded to a multiple of
     256 on the wire and sliced back before results re-enter autograd."""
@@ -393,10 +460,12 @@ class _ElasticBackend(DeepEPBackend):
         return self._slice(grad_x)
 
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
-        """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
+        """Zero-pad the feature dim to the wire width in one pass (fused Triton kernel on CUDA, handles strided rows)."""
         if not self._needs_pad:
             return t
         hidden = self._d.hidden_dim
+        if triton is not None and t.is_cuda:
+            return _triton_pad_hidden(t, hidden, self._padded_hidden)
         out = t.new_empty((*t.shape[:-1], self._padded_hidden))
         out[..., :hidden].copy_(t)
         out[..., hidden:].zero_()

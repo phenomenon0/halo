@@ -94,6 +94,8 @@ class GradientClippingMixin:
                 "expert_parallel_size for a dense model."
             )
         require_ep_config(self._ep_config)
+        if hasattr(self, "_enable_coalesced_router_grad_sync"):
+            self._enable_coalesced_router_grad_sync()
 
         def sync(params: list) -> None:
             # Before the norm, so the clip runs on fully-synced grads and matches on every rank.

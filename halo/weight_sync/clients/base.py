@@ -663,9 +663,29 @@ class WeightSyncClientBase(UpdateStream, ABC):
         )
         self.buffer_param(name, snapshot)
 
+    def _prestage_chunk(self, chunk: list[tuple[str, torch.Tensor]]) -> bool:
+        """Stage ``chunk`` into the free double-buffered stager slot on the producer stream before waiting on the
+        previous chunk's broadcast. Only runs when all tensors share one CUDA sync device and the stager supports
+        multi-slot pre-staging."""
+        stager = getattr(self, "_stager", None)
+        if stager is None or not getattr(stager, "_supports_prestage", False) or not chunk:
+            return False
+        first = chunk[0][1]
+        if first.is_cuda:
+            device = first.device
+            if not all(t.is_cuda and t.device == device for _, t in chunk):
+                return False
+            stager.stage(chunk)
+            return True
+        if getattr(self, "_force_async_flush", False):
+            stager.stage(chunk)
+            return True
+        return False
+
     def abort_weight_update(self):
         """Close an update the sync opened but cannot finish and drop the buffer; never raises. Once a chunk went
         out there is no state to return to, so the engine stays paused (:meth:`_mark_unusable`)."""
+        self._abort_pending_flush(CLEANUP_TIMEOUT_S)
         self.drain_param_buffer()
         self.release_chunk_staging()
         if not self._update_open:

@@ -9,7 +9,7 @@ from typing import Any, TypeVar
 import torch
 import torch.distributed as dist
 
-from halo.env import nccl_timeout
+from halo.env import env_flag, nccl_timeout
 from halo.hardware import current_device
 from halo.runtime.ranks import has_process_group, is_multi_rank_run
 
@@ -17,6 +17,8 @@ from halo.runtime.ranks import has_process_group, is_multi_rank_run
 _NCCL_UNSUPPORTED_DTYPES = (torch.int16, torch.uint16)
 # Per-round bytes :func:`gather_on_rank0` holds on each rank's collective device; a larger gather takes more rounds.
 _GATHER_WINDOW_BYTES = 64 * 1024 * 1024
+# Direct P2P send/recv for :func:`gather_cat_to_rank` (halves wire volume vs zero-padded SUM-reduce).
+_GATHER_CAT_P2P = env_flag("HALO_GATHER_CAT_P2P", True)
 
 _Combined = TypeVar("_Combined")
 
@@ -193,18 +195,9 @@ def all_gather_cat(tensor: torch.Tensor, dim: int, group, world_size: int) -> to
     return gathered
 
 
-def gather_cat_to_rank(
-    tensor: torch.Tensor, group: dist.ProcessGroup | None, world_size: int, *, dst: int, receive: bool = True
+def _gather_cat_to_rank_ring_reduce(
+    tensor: torch.Tensor, group: dist.ProcessGroup | None, world_size: int, *, dst: int, receive: bool
 ) -> torch.Tensor | None:
-    """COLLECTIVE over ``group``, which must hold global rank ``dst``: every rank's equal-shaped ``tensor`` concatenated
-    along dim 0 in group-rank order, on ``dst`` only (None elsewhere, and on ``dst`` without ``receive``). Like
-    :func:`gather_on_rank0` it SUM-reduces windows of the bytes over the communicator's existing ring, each rank
-    contributing zeros outside its own span, so the result is bit exact and no rank but ``dst`` holds more than a window.
-    ``dst`` allocates its result before the collective, so a raise out of it means it never entered and a caller can
-    free memory and call again with ``receive=False`` in step with its peers, which discards the result."""
-    if world_size <= 1:
-        return tensor
-    tensor = tensor.contiguous()
     position = dist.get_rank(group)
     sends = tensor.view(-1).view(torch.uint8)
     total = sends.numel() * world_size
@@ -228,3 +221,76 @@ def gather_cat_to_rank(
     ):
         pass
     return result
+
+
+def _gather_cat_to_rank_p2p(
+    tensor: torch.Tensor, group: dist.ProcessGroup | None, world_size: int, *, dst: int, receive: bool
+) -> torch.Tensor | None:
+    """Direct P2P gather along dim 0 to global rank ``dst`` in group-rank order.
+
+    Preserves the OOM-before-collective contract: ``dst`` allocates ``result`` before entering any
+    communication, copies its own shard locally (zero wire traffic), and receives peers directly
+    via ``dist.recv`` (``world_size == 2``) or coalesced ``dist.batch_isend_irecv``. Under
+    ``receive=False`` (OOM recovery), ``dst`` drains peers sequentially into one shard-sized buffer.
+    """
+    raw_dtype = tensor.dtype
+    wire_send = tensor.view(torch.uint8) if raw_dtype in _NCCL_UNSUPPORTED_DTYPES else tensor
+    my_global = dist.get_rank()
+    group_ranks = list(range(world_size)) if group is None else dist.get_process_group_ranks(group)
+
+    if my_global != dst:
+        dist.send(wire_send, dst=dst, group=group)
+        return None
+
+    my_pos = group_ranks.index(dst)
+    local_rows = tensor.shape[0]
+    if not receive:
+        scratch = torch.empty_like(wire_send)
+        for peer in group_ranks:
+            if peer != dst:
+                dist.recv(scratch, src=peer, group=group)
+        return None
+
+    result = torch.empty((local_rows * world_size, *tensor.shape[1:]), dtype=raw_dtype, device=tensor.device)
+    result_wire = result.view(torch.uint8) if raw_dtype in _NCCL_UNSUPPORTED_DTYPES else result
+    local_slice = result_wire[my_pos * local_rows : (my_pos + 1) * local_rows]
+
+    # Post peer receives before the local shard copy so NVLink P2P recv overlaps with HBM local copy.
+    if world_size == 2:
+        peer_pos = 1 - my_pos
+        peer_slice = result_wire[peer_pos * local_rows : (peer_pos + 1) * local_rows]
+        req = dist.irecv(peer_slice, src=group_ranks[peer_pos], group=group)
+        local_slice.copy_(wire_send, non_blocking=True)
+        req.wait()
+    else:
+        ops = [
+            dist.P2POp(
+                dist.irecv,
+                result_wire[pos * local_rows : (pos + 1) * local_rows],
+                peer=peer,
+                group=group,
+            )
+            for pos, peer in enumerate(group_ranks)
+            if peer != dst
+        ]
+        reqs = dist.batch_isend_irecv(ops)
+        local_slice.copy_(wire_send, non_blocking=True)
+        for req in reqs:
+            req.wait()
+    return result
+
+
+def gather_cat_to_rank(
+    tensor: torch.Tensor, group: dist.ProcessGroup | None, world_size: int, *, dst: int, receive: bool = True
+) -> torch.Tensor | None:
+    """COLLECTIVE over ``group``, which must hold global rank ``dst``: every rank's equal-shaped ``tensor`` concatenated
+    along dim 0 in group-rank order, on ``dst`` only (None elsewhere, and on ``dst`` without ``receive``). Uses direct
+    P2P ``send``/``recv`` by default (``HALO_GATHER_CAT_P2P=1``) for 2x lower wire volume and zero zero-padding, or
+    windowed SUM-reduce when disabled. ``dst`` allocates its result before the collective, so a raise out of it means
+    it never entered and a caller can free memory and call again with ``receive=False`` in step with its peers."""
+    if world_size <= 1:
+        return tensor
+    tensor = tensor.contiguous()
+    if _GATHER_CAT_P2P:
+        return _gather_cat_to_rank_p2p(tensor, group, world_size, dst=dst, receive=receive)
+    return _gather_cat_to_rank_ring_reduce(tensor, group, world_size, dst=dst, receive=receive)
