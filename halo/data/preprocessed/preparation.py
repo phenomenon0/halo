@@ -129,6 +129,26 @@ def _tokenize_splits(
     for split, split_data in splits.items():
         if split_data is None:
             continue
+        if (
+            not config.is_vlm
+            and config.mode == "text"
+            and not config.train_on_completions_only
+            and config.pack_sequences
+            and config.packing_strategy == "bfd"
+        ):
+            from halo.data.preprocessed.fast_text_prep import fast_tokenize_and_pack_bfd
+
+            fast_rows = fast_tokenize_and_pack_bfd(
+                split_data,
+                tokenizer_or_processor,
+                text_field=config.text_field,
+                max_length=config.max_length,
+                append_eos=config.append_eos,
+                num_proc=resolve_map_num_proc(config.num_proc),
+            )
+            if fast_rows is not None:
+                tokenized[split] = fast_rows
+                continue
         rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
         if config.pack_sequences:
             rows = coordinated_pack(
@@ -176,7 +196,9 @@ def _write_artifact(
         _warn_on_shard_count_ceiling(shard_indices, config.num_shards)
     else:
         # No shard index: every rank loads the whole dataset and its DataLoader splits by DP rank, at any DP size.
-        DatasetDict(splits).save_to_disk(output_dir)
+        from halo.data.preprocessed.fast_text_prep import fast_save_dataset_dict
+
+        fast_save_dataset_dict(splits, output_dir)
 
     write_stamped_sidecar(os.path.join(output_dir, METADATA_FILE), metadata)
     logger.info(f"Saved metadata to {os.path.join(output_dir, METADATA_FILE)}")

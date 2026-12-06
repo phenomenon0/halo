@@ -90,6 +90,10 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
         if is_global_main_process():
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
+            if builder == "parquet" and os.path.isfile(key):
+                from halo.data.preprocessed.fast_text_prep import load_local_parquet_fast
+
+                return load_local_parquet_fast(key)
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)

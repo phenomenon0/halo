@@ -231,6 +231,20 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
+    if config.mode == "text" and not config.train_on_completions_only:
+        from halo.data.preprocessed.fast_text_prep import fast_tokenize_text
+
+        fast_rows = fast_tokenize_text(
+            dataset,
+            tokenizer,
+            text_field=config.text_field,
+            max_length=config.max_length,
+            append_eos=config.append_eos,
+            truncate=not config.pack_sequences,
+            num_proc=resolve_map_num_proc(config.num_proc),
+        )
+        if fast_rows is not None:
+            return fast_rows
     tokenized = coordinated_map(
         dataset,
         _row_processor(config, tokenizer, eos_token_ids),
