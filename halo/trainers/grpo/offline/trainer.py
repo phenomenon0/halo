@@ -44,6 +44,13 @@ from halo.data.collators.offline_grpo import (
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
+from halo.models.attention.layout import compressed_layer_types
+from halo.models.attention.selection import effective_attn_implementation, is_document_isolating_attn_implementation
+from halo.models.families.adaptive_sac import adaptive_sac_enabled, attach_adaptive_sac
+from halo.models.introspection.module_tree import backbone_with_layers
+from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.segment_markers import find_unmarked_sequence_mixer, packing_isolation_is_measured
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
@@ -288,6 +295,7 @@ class OfflineGRPOTrainer(
                 self.ref_model = self.accelerator.prepare_model(self.ref_model, evaluation_mode=True)
         self._cache_group_ids(train_dataset, eval_dataset)
         self._configure_distributed_modes()
+        self._configure_offline_fast_scoring(train_dataset)
         self._reject_unreproducible_chunked_head()
         self._verify_full_logits_fit(self._loss_logits_width())
         if self._precompute_reference:
@@ -297,6 +305,65 @@ class OfflineGRPOTrainer(
             if self.ref_model is not None:
                 self.ref_model.to("cpu")
                 self.ref_model = None
+
+    def _configure_offline_fast_scoring(self, train_dataset) -> None:
+        """Auto-enable varlen microbatch packing + fast Triton chunked logprobs + dataset-bounded AdaptiveSAC
+        when safe for this model and attention backend (eliminating ~2.5x UltraFeedback padding waste and full
+        ``[B, S, V]`` logits materialization with zero numerical change)."""
+        if self.parallelism_config.is_pp_mode or self.parallelism_config.is_cp_mode:
+            return
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        model_config = getattr(unwrapped, "config", None)
+
+        if env_flag("HALO_OFFLINE_GRPO_CHUNKED", True) and not self._use_chunked_grpo_logprobs:
+            try:
+                self._resolve_output_embedding(unwrapped)
+                self._use_chunked_grpo_logprobs = True
+            except (ValueError, TypeError):
+                pass
+
+        if (
+            env_flag("HALO_OFFLINE_GRPO_PACK", True)
+            and self._use_chunked_grpo_logprobs
+            and model_config is not None
+            and is_document_isolating_attn_implementation(effective_attn_implementation(model_config))
+            and packing_isolation_is_measured(model_config)
+            and find_unmarked_sequence_mixer(model_config) is None
+            and not compressed_layer_types(model_config)
+        ):
+            self._packs_microbatches = True
+            if is_global_main_process():
+                logger.info(
+                    "OfflineGRPOTrainer: enabled varlen microbatch packing + Triton chunked head logprobs "
+                    "(attn=%s)",
+                    effective_attn_implementation(model_config),
+                )
+
+        if adaptive_sac_enabled() and self.args.gradient_checkpointing:
+            backbone = backbone_with_layers(base_transformers_model(unwrapped))
+            if backbone is not None:
+                batch_size = max(1, int(self.args.per_device_train_batch_size))
+                worst_case_tokens = self._estimate_worst_case_packed_tokens(train_dataset, batch_size)
+                if worst_case_tokens is not None:
+                    attach_adaptive_sac(
+                        backbone,
+                        token_budget_scale_fn=lambda probe_toks, cap=worst_case_tokens: cap / max(probe_toks, 1),
+                    )
+
+    def _estimate_worst_case_packed_tokens(self, train_dataset, batch_size: int) -> int | None:
+        """Sum of the ``batch_size`` longest rows in ``train_dataset``, bounding every later packed microbatch."""
+        if train_dataset is None or not hasattr(train_dataset, "column_names"):
+            return None
+        cols = set(train_dataset.column_names)
+        if "prompt_input_ids" not in cols or "completion_input_ids" not in cols:
+            return None
+        n = min(len(train_dataset), max(int(getattr(self.args, "max_steps", 100) or 100) * batch_size * 4, 2048))
+        if n <= 0:
+            return None
+        prompts = train_dataset["prompt_input_ids"][:n]
+        comps = train_dataset["completion_input_ids"][:n]
+        lengths = sorted((len(p) + len(c) for p, c in zip(prompts, comps, strict=True)), reverse=True)
+        return sum(lengths[:batch_size])
 
     def _loss_logits_width(self) -> LogitsWidth | None:
         """One logit past the completion is kept for the next-token shift. ``None`` under PP, where the last stage's

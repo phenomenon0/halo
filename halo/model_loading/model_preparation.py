@@ -41,8 +41,10 @@ from halo.models.attention.selection import (
     verify_live_sinks_carried,
 )
 from halo.models.families.inkling2 import apply_inkling2_patches
+from halo.models.families.muse_glimmer import apply_muse_glimmer_patches
 from halo.models.families.muse_spark import apply_muse_spark_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
+from halo.models.families.qwen3_opt import apply_qwen3_patches
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
 from halo.models.families.zaya import apply_zaya_patches
 from halo.models.hyper_connections import apply_hyper_connection_patches
@@ -194,6 +196,9 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else its router matmuls fp32 hidden states against the weight the run dtype cast to bf16.
     if model_type_matches(model_config, "inkling2"):
         apply_inkling2_patches()
+    # Else all 52 layers run unfused eager CenteredRMSNorm/QKNorm+RoPE/SwiGLU/sigmoid-gate and full-vocab softcap logits.
+    if model_type_matches(model_config, "muse_glimmer"):
+        apply_muse_glimmer_patches()
     # Else its residual gates, which transformers keeps in fp32, mix the residual stream in bf16 after the run dtype cast.
     if model_type_matches(model_config, "muse_spark"):
         apply_muse_spark_patches()
@@ -201,6 +206,8 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # no engine clamps, and Radio's layer scale trains a value no engine reads.
     if model_type_matches(model_config, "nemotron_h"):
         apply_nemotron_h_patches()
+    if model_type_matches(model_config, "qwen3"):
+        apply_qwen3_patches()
     # Else the 95 GiB n-gram table is a trainable parameter every wrap, cast, optimizer and save would carry, every
     # sparse layer reads a [T, T] mask, and packed documents leak through the per-layer embedding.
     if model_type_matches(model_config, "qwen4_exp"):

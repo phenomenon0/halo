@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import torch
 
 from halo.kernels.fp32_matmul import gemm_dtype, mm_fp32
+from halo.kernels.fused_chunked_logprobs import triton_chunked_head_logprobs, triton_head_logprobs_enabled
 
 # The working set is a few [seq, vocab] fp32 tiles (4096 × 16384 × 4 B = 256 MiB each); tiles sized well below this
 # leave the sweep launch-bound on large-vocabulary models.
@@ -433,6 +434,17 @@ def chunked_head_logprobs(
     form is its warm-up. Raises ``ValueError`` on a ``low_rank`` delta whose shapes do not match the head."""
     _validate_low_rank(hidden, weight, low_rank)
     multi = targets.dim() > 1 and targets.shape[:-1] == hidden.shape[:-1]
+    if not multi and not low_rank and hidden.is_cuda and triton_head_logprobs_enabled():
+        return triton_chunked_head_logprobs(
+            hidden,
+            weight,
+            targets,
+            bias,
+            temperature,
+            logit_scale=logit_scale,
+            softcap=softcap,
+            compute_entropy=compute_entropy,
+        )
     flat_targets = targets.reshape(-1, targets.shape[-1]) if multi else targets.reshape(-1)
     low_rank_tensors = [
         tensor

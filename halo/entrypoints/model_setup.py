@@ -29,6 +29,7 @@ from halo.data.collators.collator_rules import (
 )
 from halo.distributed.tensor_parallel.hf_plan import is_input_embedding_tp_sharded
 from halo.entrypoints.script import ScriptContext
+from halo.env import env_flag
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
 from halo.model_loading.liger.dispatch import finalize_liger_after_direct_load
 from halo.model_loading.parallel.frozen_models import load_reference_model_for_preference
@@ -47,13 +48,16 @@ from halo.models.attention.selection import (
     FLASH_ATTENTION_DETERMINISTIC_ENV,
     declares_attention_backends,
     declares_flash_attention,
+    effective_attn_implementation,
     fa4_varlen_refusal,
     flash_attention_2_in_place_of_fa4,
     flash_attention_deterministic,
     is_fa4_demoted_by_determinism,
+    is_flash_attn_implementation,
     preferred_flash_impl,
     uses_fa4_dedicated_head_dim,
 )
+from halo.models.introspection.config_access import config_model_types
 from halo.models.introspection.context_window import is_bounded_length, resolve_length_to_context
 from halo.models.introspection.modality import is_vlm_model
 from halo.models.mtp.spec import MtpHeadRequest
@@ -301,6 +305,35 @@ def reject_multimodal_model_without_seq_cls_head(model_config: ModelArguments) -
     )
 
 
+_HOPPER_PADDED_FA3_MODEL_TYPES = frozenset({"qwen3", "muse_glimmer", "muse_glimmer_text"})
+
+
+def _resolve_hopper_padded_flash_attn(
+    attn_default: str | None, model_config: ModelArguments, training_config
+) -> str | None:
+    """Upgrade an unpinned Hopper ``sdpa`` padded-batch default to native FlashAttention-3 for dense
+    ``qwen3`` / ``muse_glimmer`` models (leaving :func:`default_padded_attn_implementation` untouched) so
+    ``OfflineGRPOTrainer`` packed varlen micro-batches activate on Hopper as well as Blackwell."""
+    requested = attn_default or model_config.attn_implementation
+    if (
+        requested == "sdpa"
+        and not model_config.attn_implementation
+        and env_flag("HALO_HOPPER_PADDED_FA3", True)
+        and preferred_flash_impl() == "flash_attention_3"
+        and resolve_training_dtype(training_config) != torch.float32
+    ):
+        try:
+            ckpt_cfg = fetch_checkpoint_config(model_config, tag="hopper_padded_fa3_attn")
+            if (
+                any(mt in _HOPPER_PADDED_FA3_MODEL_TYPES for mt in config_model_types(ckpt_cfg))
+                and declares_flash_attention(ckpt_cfg)
+            ):
+                return None
+        except Exception:
+            pass
+    return requested
+
+
 def load_model_and_tokenizer(
     context: ScriptContext,
     training_config,
@@ -343,7 +376,7 @@ def load_model_and_tokenizer(
         parallelism_config=context.parallelism_config,
         dtype=resolve_training_dtype(training_config),
         trust_remote_code=model_config.trust_remote_code,
-        attn_implementation=attn_default or model_config.attn_implementation,
+        attn_implementation=_resolve_hopper_padded_flash_attn(attn_default, model_config, training_config),
         model_config_overrides=overrides,
         use_liger_kernel=use_liger_kernel,
         liger_kernel_config=training_config.liger_kernel_config,
@@ -584,6 +617,12 @@ def load_preference_models(
     attn_default = default_padded_attn_implementation(model_config, sinks_reset=args.reset_sinks)
     policy = load_policy_model(context, config, model_config, args, vlm_run=vlm_run, attn_default=attn_default)
     peft_config = configure_adapter_training(args, policy.model, model_config, "CAUSAL_LM")
+    policy_attn = effective_attn_implementation(policy.model.config)
+    ref_attn_default = (
+        policy_attn
+        if (not model_config.attn_implementation and attn_default == "sdpa" and is_flash_attn_implementation(policy_attn))
+        else attn_default
+    )
     ref_model = load_reference_model_for_preference(
         args,
         model_config,
@@ -593,7 +632,7 @@ def load_preference_models(
         is_vlm=policy.is_vlm,
         method=method,
         reset_sinks=args.reset_sinks,
-        attn_default=attn_default,
+        attn_default=ref_attn_default,
     )
     tokenizer = apply_max_length(config, args, policy.model, policy.tokenizer)
     processing_class = install_resolved_tokenizer(policy.processing_class, tokenizer)
