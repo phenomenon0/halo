@@ -264,6 +264,41 @@ _LARGE_VOCAB_FLCE_OVERRIDES: dict[str, dict[str, bool]] = {
 }
 
 
+_GPTOSS_FLCE_MIN_TOKENS = 2048
+
+
+def _wrap_gptoss_flce_fp32_accum() -> None:
+    """Ensure GptOss Liger FLCE accumulates lm_head dW in fp32 (matching Halo's fused_head_ce_sum) and skips
+    chunked FLCE on tiny microbatches (<=1024 tokens, ~0.39 GiB logits) where chunking saves 0 GiB VRAM."""
+    try:
+        from transformers.models.gpt_oss.modeling_gpt_oss import GptOssForCausalLM
+    except Exception:
+        return
+    orig_fwd = GptOssForCausalLM.forward
+    if getattr(orig_fwd, "_halo_gptoss_flce_wrapped", False):
+        return
+
+    import functools
+    import torch
+
+    @functools.wraps(orig_fwd)
+    def _gptoss_flce_guarded_forward(self, *args, **kwargs):
+        labels = kwargs.get("labels")
+        shift_labels = kwargs.get("shift_labels")
+        has_labels = labels is not None or shift_labels is not None
+        if self.training and has_labels and kwargs.get("skip_logits") is None:
+            inp = kwargs.get("input_ids") if kwargs.get("input_ids") is not None else (args[0] if args else kwargs.get("inputs_embeds"))
+            n_tok = int(inp.shape[0] * inp.shape[1]) if (inp is not None and hasattr(inp, "shape") and len(inp.shape) >= 2) else _GPTOSS_FLCE_MIN_TOKENS
+            if n_tok < _GPTOSS_FLCE_MIN_TOKENS:
+                kwargs["skip_logits"] = False
+            else:
+                kwargs.setdefault("accum_dtype", torch.float32)
+        return orig_fwd(self, *args, **kwargs)
+
+    _gptoss_flce_guarded_forward._halo_gptoss_flce_wrapped = True
+    GptOssForCausalLM.forward = _gptoss_flce_guarded_forward
+
+
 def _large_vocab_flce_override(model_type: str) -> dict[str, bool]:
     if model_type == "gpt_oss" and env_flag("HALO_GPTOSS_FLCE_DEFAULT", True):
         return _LARGE_VOCAB_FLCE_OVERRIDES["gpt_oss"]
@@ -425,6 +460,9 @@ def _run_resolved_applier(
             install_fused_gptoss_aux_loss()
         except Exception:
             pass
+        if call_config.get("fused_linear_cross_entropy"):
+            patch_loss_utils_cross_entropy()
+            _wrap_gptoss_flce_fp32_accum()
     if torch.nn.LayerNorm is not torch.nn.modules.normalization.LayerNorm:
         raise RuntimeError(
             f"The Liger applier for {model_type} rebound torch.nn.LayerNorm to {torch.nn.LayerNorm.__name__} for "
