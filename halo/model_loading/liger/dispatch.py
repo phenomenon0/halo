@@ -267,16 +267,9 @@ _LARGE_VOCAB_FLCE_OVERRIDES: dict[str, dict[str, bool]] = {
 _GPTOSS_FLCE_MIN_TOKENS = 2048
 
 
-def _wrap_gptoss_flce_fp32_accum() -> None:
-    """Ensure GptOss Liger FLCE accumulates lm_head dW in fp32 (matching Halo's fused_head_ce_sum) and skips
-    chunked FLCE on tiny microbatches (<=1024 tokens, ~0.39 GiB logits) where chunking saves 0 GiB VRAM."""
-    try:
-        from transformers.models.gpt_oss.modeling_gpt_oss import GptOssForCausalLM
-    except Exception:
-        return
-    orig_fwd = GptOssForCausalLM.forward
+def _make_gptoss_flce_wrapper(orig_fwd):
     if getattr(orig_fwd, "_halo_gptoss_flce_wrapped", False):
-        return
+        return orig_fwd
 
     import functools
     import torch
@@ -286,9 +279,17 @@ def _wrap_gptoss_flce_fp32_accum() -> None:
         labels = kwargs.get("labels")
         shift_labels = kwargs.get("shift_labels")
         has_labels = labels is not None or shift_labels is not None
-        if self.training and has_labels and kwargs.get("skip_logits") is None:
-            inp = kwargs.get("input_ids") if kwargs.get("input_ids") is not None else (args[0] if args else kwargs.get("inputs_embeds"))
-            n_tok = int(inp.shape[0] * inp.shape[1]) if (inp is not None and hasattr(inp, "shape") and len(inp.shape) >= 2) else _GPTOSS_FLCE_MIN_TOKENS
+        if self.training and has_labels and kwargs.get("skip_logits") is not False:
+            inp = (
+                kwargs.get("input_ids")
+                if kwargs.get("input_ids") is not None
+                else (args[0] if args else kwargs.get("inputs_embeds"))
+            )
+            n_tok = (
+                int(inp.shape[0] * inp.shape[1])
+                if (inp is not None and hasattr(inp, "shape") and len(inp.shape) >= 2)
+                else _GPTOSS_FLCE_MIN_TOKENS
+            )
             if n_tok < _GPTOSS_FLCE_MIN_TOKENS:
                 kwargs["skip_logits"] = False
             else:
@@ -296,7 +297,39 @@ def _wrap_gptoss_flce_fp32_accum() -> None:
         return orig_fwd(self, *args, **kwargs)
 
     _gptoss_flce_guarded_forward._halo_gptoss_flce_wrapped = True
-    GptOssForCausalLM.forward = _gptoss_flce_guarded_forward
+    return _gptoss_flce_guarded_forward
+
+
+def _wrap_gptoss_flce_fp32_accum() -> None:
+    """Wrap GptOss Liger ``lce_forward`` at both module and class level so TRL's post-load model-instance
+    re-application also accumulates lm_head dW in fp32 and skips chunked FLCE on tiny microbatches (<2048 tokens)."""
+    orig_lce = None
+    wrapped_lce = None
+    try:
+        import liger_kernel.transformers.model.gpt_oss as liger_gptoss
+
+        orig_lce = getattr(liger_gptoss, "lce_forward", None)
+        if orig_lce is not None:
+            wrapped_lce = _make_gptoss_flce_wrapper(orig_lce)
+            liger_gptoss.lce_forward = wrapped_lce
+    except Exception:
+        pass
+    if orig_lce is not None and wrapped_lce is not None:
+        try:
+            import liger_kernel.transformers.monkey_patch as liger_mp
+
+            for attr_name, attr_val in list(vars(liger_mp).items()):
+                if attr_val is orig_lce:
+                    setattr(liger_mp, attr_name, wrapped_lce)
+        except Exception:
+            pass
+    try:
+        from transformers.models.gpt_oss.modeling_gpt_oss import GptOssForCausalLM
+
+        if getattr(GptOssForCausalLM, "forward", None) is not None:
+            GptOssForCausalLM.forward = _make_gptoss_flce_wrapper(GptOssForCausalLM.forward)
+    except Exception:
+        pass
 
 
 def _large_vocab_flce_override(model_type: str) -> dict[str, bool]:
@@ -450,6 +483,8 @@ def _run_resolved_applier(
         call_config["cross_entropy"] = False
         patch_loss_utils_cross_entropy()
 
+    if model_type == "gpt_oss" and call_config.get("fused_linear_cross_entropy"):
+        _wrap_gptoss_flce_fp32_accum()
     if is_global_main_process():
         logger.info(f"Applying Liger Kernel for {model_type}: {filtered_config}")
     apply_fn(**call_config)
