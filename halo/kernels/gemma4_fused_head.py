@@ -675,7 +675,7 @@ def install_gemma4_runtime_optimizations() -> None:
                 and cos.shape[1] == sin.shape[1] == (x.shape[1] if unsqueeze_dim == 2 else x.shape[2])
                 and not cos.requires_grad
                 and not sin.requires_grad
-                and _env_flag("HALO_GEMMA4_FUSED_ROPE", True)
+                and _env_flag("HALO_GEMMA4_FUSED_ROPE", False)
             ):
                 return fused_gemma4_apply_rotary_pos_emb(x, cos, sin, unsqueeze_dim=unsqueeze_dim)
             return orig_rope(x, cos, sin, unsqueeze_dim=unsqueeze_dim)

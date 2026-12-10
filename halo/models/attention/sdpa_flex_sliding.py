@@ -505,7 +505,7 @@ def _fa3_sliding_fn():
     enabled, else ``None``. Supports ``head_dim<=256``, GQA, ``softmax_scale=1.0``, and ``window_size=(W-1, 0)``
     in a single batched WGMMA+TMA launch across all batch rows."""
     global _fa3_sliding_cached
-    if not env_flag("HALO_FA3_SLIDING", True):
+    if not env_flag("HALO_FA3_SLIDING", False):
         return None
     if _fa3_sliding_cached is False:
         if is_hopper_gpu():
@@ -607,7 +607,7 @@ def flex_sliding_attention(
         # SDPA would run this head on its mem-efficient kernel alone.
         and (query.shape[-1] > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled())
     )
-    if mem_efficient_only and env_flag("HALO_WIDE_HEAD_TRITON", True):
+    if mem_efficient_only and env_flag("HALO_WIDE_HEAD_TRITON", False):
         q_c, k_c, v_c = to_autocast_dtype(query, key, value)
         if wide_head_supported(q_c, k_c, v_c):
             if attention_mask is None:
