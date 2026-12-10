@@ -22,6 +22,7 @@ from halo.kernels.wide_head_attention import (
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
+from halo.models.introspection.config_access import get_config_field
 from halo.models.attention.selection import (
     FLASH_MAX_HEAD_DIM,
     declared_model_class,
@@ -663,6 +664,23 @@ def _is_unpadded_2d_mask(attention_mask: torch.Tensor | None, kv_length: int, kv
     return bool((view.bool().sum() == view.numel()).item())
 
 
+def _sliding_head_dim_ok(config) -> bool:
+    """True when sliding-window layers fit FlashAttention's head_dim limit (heterogeneous-config safe)."""
+    if config is None:
+        return False
+    per_layer = getattr(config, "per_layer_config", None)
+    if per_layer:
+        sliding_dims = [
+            getattr(lc, "head_dim", 0) or 0
+            for lc in per_layer
+            if getattr(lc, "layer_type", None) == "sliding_attention"
+            or getattr(lc, "sliding_window", None) is not None
+        ]
+        if sliding_dims:
+            return max(sliding_dims) <= FLASH_MAX_HEAD_DIM
+    return get_config_field(config, "head_dim", 0, per_layer_reduce=min) <= FLASH_MAX_HEAD_DIM
+
+
 def _flex_sliding_sdpa_mask(*args, **kwargs):
     """Thin wrapper over transformers' ``sdpa_mask`` that:
     1. On Hopper with FA3 available, returns a zero-overhead sentinel for plain causal sliding-window masks
@@ -701,9 +719,9 @@ def _flex_sliding_sdpa_mask(*args, **kwargs):
         is_plain_sliding
         and dtype in (torch.bfloat16, torch.float16)
         and _fa3_sliding_fn() is not None
-        and getattr(config, "num_kv_shared_layers", 0) == 0
-        and getattr(config, "attention_dropout", 0.0) == 0.0
-        and getattr(config, "head_dim", 0) <= FLASH_MAX_HEAD_DIM
+        and get_config_field(config, "num_kv_shared_layers", 0, per_layer_reduce=max) == 0
+        and get_config_field(config, "attention_dropout", 0.0, per_layer_reduce=max) == 0.0
+        and _sliding_head_dim_ok(config)
     ):
         sentinel = torch.empty((0,), dtype=torch.bool, device=device)
         setattr(sentinel, _PLAIN_SLIDING_SENTINEL_ATTR, (batch_size, q_length, kv_length, int(local_size)))
