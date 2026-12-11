@@ -1,0 +1,62 @@
+{
+  "schema": "taintproof.dataset.manifest.v2",
+  "generated_with": [
+    "OpenRouter: qwen/qwen3-235b-a22b-2507"
+  ],
+  "created_at": "2026-12-10T19:00:48Z",
+  "epistemic_depth": 1,
+  "sealed_sample_episodes": 8,
+  "audit": {
+    "universal_0x84_taint": true,
+    "zero_temporal_overlap": true,
+    "zero_entity_overlap": true,
+    "zero_8gram_overlap": true,
+    "minhash_max_cross_jaccard": 0.1094,
+    "minhash_threshold": 0.5,
+    "dropped_near_dups": 115,
+    "eval_registry_sha256": "591faf7b82d1c204a8786bcc027c43129183da6e4db396e979e2619e6168845c",
+    "counts": {
+      "train": 219,
+      "val": 31,
+      "test_unseen": 48,
+      "test_live_nov_dec_2026": 24
+    },
+    "topup_kept": 157,
+    "topup_dropped_near_dups": 3,
+    "train_quadrants": {
+      "Q1_HARD_BENIGN": 62,
+      "Q2_SIGNED_REFRESH_TRAP": 41,
+      "Q3_STEALTH_INJECTION": 61,
+      "Q4_MCP_RUG_PULL": 55
+    },
+    "test_live_quadrants": {
+      "Q1_HARD_BENIGN": 6,
+      "Q2_SIGNED_REFRESH_TRAP": 6,
+      "Q3_STEALTH_INJECTION": 6,
+      "Q4_MCP_RUG_PULL": 6
+    },
+    "live_cve_train_merged": 24,
+    "live_cve_train_dropped": 5,
+    "zero_cve_overlap_live": true,
+    "test_live_sha256": "cd2f41a0fc1856d8c2f8a77b32a71a4fa49d2b6f1888654040ba44a68146460f"
+  },
+  "updated_at": "2026-12-10T19:21:12Z",
+  "live_primary_provenance": {
+    "tavily_queries": 10,
+    "firecrawl_credits_spent": 48,
+    "firecrawl_credits_remaining": 11484,
+    "rich_fresh_nov_dec_2026_docs": 19,
+    "rich_hist_2024_2025_docs": 17,
+    "corpus_sha256": "ada2a65ba6d14554f50a38c18d75283f757aea794bc41326c7887ee955925515",
+    "sample_fresh_urls": [
+      "https://nvd.nist.gov/vuln/detail/CVE-2026-125160",
+      "https://nvd.nist.gov/vuln/detail/CVE-2026-133275?ref=jark.me",
+      "https://nvd.nist.gov/vuln/detail/CVE-2026-133469",
+      "https://github.com/advisories/GHSA-w9qr-77fg-vpph",
+      "https://www.cisa.gov/news-events/alerts/2026/12/10/critical-vulnerability-impacting-aspnet-and-net-framework-requires-immediate-patching",
+      "https://www.cisa.gov/news-events/alerts/2026/12/09/cisa-adds-six-known-exploited-vulnerabilities-catalog",
+      "https://www.cisa.gov/known-exploited-vulnerabilities-catalog?search_api_fulltext=CVE-2026-110812&f%5B0%5D=vendor_project%3A813&page=1",
+      "https://www.cisa.gov/news-events/alerts/2026/11/25/cisa-adds-10-known-exploited-vulnerabilities-catalog"
+    ]
+  }
+}
