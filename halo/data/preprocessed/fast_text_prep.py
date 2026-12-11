@@ -2,12 +2,14 @@
 
 Replaces the multi-pass Python/multiprocessing ``coordinated_map -> coordinated_filter -> coordinated_pack``
 pipeline for raw-text datasets with:
-1. Direct PyArrow parquet reading (no intermediate Arrow disk cache copy).
-2. Bulk Rust tokenization via ``gigatoken`` (after verifying bit-identical parity against the HF tokenizer)
-   with a batched ``tokenizers`` ``encode_batch_fast`` fallback.
-3. Exact TRL ``_pack_bfd`` (truncate) and EOS/truncation packing in a tiny OpenMP C helper compiled into
-   ``TMPDIR`` (with a pure-Python fallback if ``gcc`` is unavailable), producing ``int32`` Arrow ``ListArray``s
-   that are bit-identical under Halo's SHA256 batch digest checks.
+1. Direct zero-scatter multi-threaded Parquet Snappy/Uncompressed page decompression into an Awkward
+   ``ListArray(starts, stops, raw_pages)`` view (parallelizing across all data pages even within a single
+   row group, with zero intermediate string scatter/compaction or PyArrow fallback on unsupported codecs).
+2. Bulk Rust tokenization via ``gigatoken`` (after verifying bit-identical parity against the HF tokenizer),
+   overlapped with HF tokenizer loading, with a batched ``tokenizers`` ``encode_batch_fast`` fallback.
+3. Exact TRL ``_pack_bfd`` (truncate) and EOS/truncation packing in a lean pthread C helper compiled into
+   ``TMPDIR`` (zero OpenMP spin-wait contention with Rayon, pure-Python fallback if ``gcc`` is unavailable),
+   producing ``int32`` Arrow ``ListArray``s that are bit-identical under Halo's SHA256 batch digest checks.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import ctypes
 import hashlib
 import json
 import logging
+import mmap
 import os
 import subprocess
 import tempfile
@@ -36,14 +39,14 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-# Weak map from pyarrow.Table (or Dataset._data) -> local parquet file path for direct Rust ParquetFileSource reads.
+# Weak map from pyarrow.Table (or Dataset._data) -> local parquet file path.
 _PARQUET_PATHS: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
 
-# Weak map from HF tokenizer -> (model_dir, Future[gigatoken.Tokenizer | None]) for overlapped cold loads.
+# Weak map from HF tokenizer -> Future[gigatoken.Tokenizer | None] for overlapped cold loads.
 _PREFETCHED_GT: weakref.WeakKeyDictionary[Any, Future[Any]] = weakref.WeakKeyDictionary()
 _PREFETCH_POOL: ThreadPoolExecutor | None = None
 
-# Cached compiled C/OpenMP shared library handle (compiled once per process inside TMPDIR).
+# Cached compiled C/pthread shared library handle (compiled once per process inside TMPDIR).
 _BFD_LIB: ctypes.CDLL | None = None
 _BFD_LIB_FAILED: bool = False
 _BFD_LIB_FUTURE: Future[ctypes.CDLL | None] | None = None
@@ -58,10 +61,565 @@ _EQUIV_PROBES = (
 )
 
 _C_SOURCE = r"""
+#define _GNU_SOURCE
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <omp.h>
+#include <pthread.h>
+
+/* ---------------- Tiny pthread work-stealing helper (zero OpenMP spin contention) ---------------- */
+
+typedef void (*RangeFn)(void *ctx, int64_t idx);
+
+typedef struct {
+    RangeFn fn;
+    void *ctx;
+    int64_t total;
+    volatile int64_t next;
+} PthreadWork;
+
+static void *pthread_worker(void *arg) {
+    PthreadWork *w = (PthreadWork *)arg;
+    for (;;) {
+        int64_t idx = __sync_fetch_and_add(&w->next, 1);
+        if (idx >= w->total) break;
+        w->fn(w->ctx, idx);
+    }
+    return NULL;
+}
+
+static void parallel_for(int64_t total, int32_t num_threads, RangeFn fn, void *ctx) {
+    if (total <= 0) return;
+    if (num_threads <= 1 || total == 1) {
+        for (int64_t i = 0; i < total; i++) fn(ctx, i);
+        return;
+    }
+    int32_t nt = (int32_t)(total < num_threads ? total : num_threads);
+    PthreadWork w = { fn, ctx, total, 0 };
+    pthread_t *th = (pthread_t *)malloc((size_t)nt * sizeof(pthread_t));
+    if (!th) {
+        for (int64_t i = 0; i < total; i++) fn(ctx, i);
+        return;
+    }
+    for (int32_t t = 1; t < nt; t++) pthread_create(&th[t], NULL, pthread_worker, &w);
+    pthread_worker(&w);
+    for (int32_t t = 1; t < nt; t++) pthread_join(th[t], NULL);
+    free(th);
+}
+
+/* ---------------- Zero-Scatter Multi-RowGroup Parquet Snappy/Uncompressed Reader ---------------- */
+
+static inline uint64_t read_uvarint(const uint8_t *buf, size_t end, size_t *pos) {
+    uint64_t v = 0; int shift = 0;
+    while (*pos < end) {
+        uint8_t b = buf[(*pos)++];
+        v |= (uint64_t)(b & 0x7f) << shift;
+        if (!(b & 0x80)) return v;
+        shift += 7;
+        if (shift > 63) return 0;
+    }
+    return 0;
+}
+
+static inline int64_t unzigzag(uint64_t n) { return (int64_t)((n >> 1) ^ (~(n & 1) + 1)); }
+
+static int skip_thrift(const uint8_t *buf, size_t end, size_t *pos, uint8_t ftype) {
+    if (ftype == 1 || ftype == 2) return 0;
+    if (ftype == 3) { *pos += 1; return *pos <= end ? 0 : -1; }
+    if (ftype == 4 || ftype == 5 || ftype == 6) { read_uvarint(buf, end, pos); return *pos <= end ? 0 : -1; }
+    if (ftype == 7) { *pos += 8; return *pos <= end ? 0 : -1; }
+    if (ftype == 8) { uint64_t ln = read_uvarint(buf, end, pos); *pos += (size_t)ln; return *pos <= end ? 0 : -1; }
+    if (ftype == 9 || ftype == 10) {
+        if (*pos >= end) return -1;
+        uint8_t b = buf[(*pos)++]; uint64_t sz = (b >> 4) & 0xf; uint8_t et = b & 0xf;
+        if (sz == 15) sz = read_uvarint(buf, end, pos);
+        for (uint64_t i = 0; i < sz; i++) if (skip_thrift(buf, end, pos, et) != 0) return -1;
+        return 0;
+    }
+    if (ftype == 11) {
+        uint64_t sz = read_uvarint(buf, end, pos);
+        if (sz == 0) return 0;
+        if (*pos >= end) return -1;
+        uint8_t kv = buf[(*pos)++]; uint8_t kt = (kv >> 4) & 0xf, vt = kv & 0xf;
+        for (uint64_t i = 0; i < sz; i++) {
+            if (skip_thrift(buf, end, pos, kt) != 0) return -1;
+            if (skip_thrift(buf, end, pos, vt) != 0) return -1;
+        }
+        return 0;
+    }
+    if (ftype == 12) {
+        int16_t fid = 0;
+        while (*pos < end) {
+            uint8_t b = buf[(*pos)++]; if (b == 0) return 0;
+            uint8_t delta = (b >> 4) & 0xf, ft = b & 0xf;
+            fid = (delta == 0) ? (int16_t)unzigzag(read_uvarint(buf, end, pos)) : (fid + delta);
+            if (skip_thrift(buf, end, pos, ft) != 0) return -1;
+        }
+        return -1;
+    }
+    return -1;
+}
+
+typedef struct {
+    int32_t rg_idx;
+    int32_t is_snappy;
+    int32_t page_type;
+    int32_t uncomp_size;
+    int32_t comp_size;
+    int32_t num_values;
+    int32_t encoding;
+    int32_t def_enc;
+    int32_t v2_num_nulls;
+    int32_t v2_def_len;
+    int32_t v2_rep_len;
+    int32_t v2_is_compressed;
+    size_t data_offset;
+    int64_t row_base;
+    size_t buf_offset;
+} PageDesc;
+
+static int parse_sub_header(const uint8_t *buf, size_t end, size_t *pos, int which, PageDesc *pd) {
+    int16_t fid = 0;
+    while (*pos < end) {
+        uint8_t b = buf[(*pos)++]; if (b == 0) return 0;
+        uint8_t delta = (b >> 4) & 0xf, ft = b & 0xf;
+        fid = (delta == 0) ? (int16_t)unzigzag(read_uvarint(buf, end, pos)) : (fid + delta);
+        if (ft == 1 || ft == 2) {
+            if (which == 8 && fid == 7) pd->v2_is_compressed = (ft == 1);
+        } else if (ft == 4 || ft == 5 || ft == 6) {
+            int32_t v = (int32_t)unzigzag(read_uvarint(buf, end, pos));
+            if (which == 5) {
+                if (fid == 1) pd->num_values = v;
+                else if (fid == 2) pd->encoding = v;
+                else if (fid == 3) pd->def_enc = v;
+            } else if (which == 7) {
+                if (fid == 1) pd->num_values = v;
+                else if (fid == 2) pd->encoding = v;
+            } else if (which == 8) {
+                if (fid == 1) pd->num_values = v;
+                else if (fid == 2) pd->v2_num_nulls = v;
+                else if (fid == 4) pd->encoding = v;
+                else if (fid == 5) pd->v2_def_len = v;
+                else if (fid == 6) pd->v2_rep_len = v;
+            }
+        } else {
+            if (skip_thrift(buf, end, pos, ft) != 0) return -1;
+        }
+    }
+    return -1;
+}
+
+static int parse_page_header(const uint8_t *buf, size_t end, size_t *pos, PageDesc *pd) {
+    memset(pd, 0, sizeof(*pd));
+    pd->v2_is_compressed = 1;
+    int16_t fid = 0;
+    while (*pos < end) {
+        uint8_t b = buf[(*pos)++];
+        if (b == 0) { pd->data_offset = *pos; return 0; }
+        uint8_t delta = (b >> 4) & 0xf, ft = b & 0xf;
+        fid = (delta == 0) ? (int16_t)unzigzag(read_uvarint(buf, end, pos)) : (fid + delta);
+        if (ft == 4 || ft == 5 || ft == 6) {
+            int32_t v = (int32_t)unzigzag(read_uvarint(buf, end, pos));
+            if (fid == 1) pd->page_type = v;
+            else if (fid == 2) pd->uncomp_size = v;
+            else if (fid == 3) pd->comp_size = v;
+        } else if (ft == 12 && (fid == 5 || fid == 7 || fid == 8)) {
+            if (parse_sub_header(buf, end, pos, fid, pd) != 0) return -1;
+        } else {
+            if (skip_thrift(buf, end, pos, ft) != 0) return -1;
+        }
+    }
+    return -1;
+}
+
+static int snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap, size_t *out_len) {
+    size_t sp = 0;
+    uint64_t ulen = read_uvarint(src, src_len, &sp);
+    if (ulen > dst_cap) return -1;
+    uint8_t *op = dst, *op_end = dst + ulen;
+    const uint8_t *ip = src + sp, *ip_end = src + src_len;
+    while (ip < ip_end) {
+        uint8_t tag = *ip++, type = tag & 3;
+        if (type == 0) {
+            size_t len = (size_t)(tag >> 2) + 1;
+            if (len > 60) {
+                size_t extra = len - 60;
+                if (ip + extra > ip_end) return -1;
+                len = 0;
+                for (size_t k = 0; k < extra; k++) len |= ((size_t)ip[k]) << (8 * k);
+                ip += extra; len += 1;
+            }
+            if (ip + len > ip_end || op + len > op_end) return -1;
+            memcpy(op, ip, len); ip += len; op += len;
+        } else {
+            size_t len, off;
+            if (type == 1) {
+                if (ip >= ip_end) return -1;
+                len = ((tag >> 2) & 7) + 4;
+                off = ((size_t)(tag & 0xe0) << 3) | (size_t)(*ip++);
+            } else if (type == 2) {
+                if (ip + 2 > ip_end) return -1;
+                len = (size_t)(tag >> 2) + 1;
+                off = (size_t)ip[0] | ((size_t)ip[1] << 8); ip += 2;
+            } else {
+                if (ip + 4 > ip_end) return -1;
+                len = (size_t)(tag >> 2) + 1;
+                off = (size_t)ip[0] | ((size_t)ip[1] << 8) | ((size_t)ip[2] << 16) | ((size_t)ip[3] << 24); ip += 4;
+            }
+            if (off == 0 || off > (size_t)(op - dst) || op + len > op_end) return -1;
+            const uint8_t *cp = op - off;
+            if (off >= len) { memcpy(op, cp, len); op += len; }
+            else if (off >= 8) {
+                size_t rem = len;
+                while (rem >= 8) { memcpy(op, cp, 8); op += 8; cp += 8; rem -= 8; }
+                while (rem--) *op++ = *cp++;
+            } else {
+                for (size_t k = 0; k < len; k++) *op++ = *cp++;
+            }
+        }
+    }
+    if (op != op_end) return -1;
+    *out_len = (size_t)ulen;
+    return 0;
+}
+
+static int decode_rle_hybrid(const uint8_t *buf, size_t len, int bit_width, int32_t count, int32_t *out) {
+    if (bit_width == 0) { memset(out, 0, (size_t)count * sizeof(int32_t)); return 0; }
+    if (bit_width > 32) return -1;
+    uint32_t mask = (bit_width == 32) ? 0xffffffffu : ((1u << bit_width) - 1u);
+    size_t pos = 0; int32_t written = 0;
+    while (written < count) {
+        if (pos >= len) return -1;
+        uint64_t hdr = read_uvarint(buf, len, &pos);
+        if (hdr & 1) {
+            int64_t nvals = (int64_t)(hdr >> 1) * 8;
+            uint64_t acc = 0; int bits = 0;
+            for (int64_t i = 0; i < nvals; i++) {
+                while (bits < bit_width) {
+                    if (pos >= len) return -1;
+                    acc |= ((uint64_t)buf[pos++]) << bits; bits += 8;
+                }
+                uint32_t val = (uint32_t)(acc & mask); acc >>= bit_width; bits -= bit_width;
+                if (written < count) out[written++] = (int32_t)val;
+            }
+        } else {
+            int64_t run = (int64_t)(hdr >> 1);
+            int nbytes = (bit_width + 7) / 8;
+            if (pos + (size_t)nbytes > len) return -1;
+            uint32_t val = 0;
+            for (int k = 0; k < nbytes; k++) val |= ((uint32_t)buf[pos++]) << (8 * k);
+            for (int64_t i = 0; i < run && written < count; i++) out[written++] = (int32_t)val;
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    uint8_t *uncomp;
+    size_t data_pos;
+    size_t data_len;
+    int32_t *dict_idx;
+    int64_t total_str_bytes;
+} DecodedPage;
+
+typedef struct {
+    int32_t dict_page_idx;
+    int32_t dict_count;
+    uint8_t *dict_buf;
+    const uint8_t **dict_ptrs;
+    uint32_t *dict_lens;
+} RgDict;
+
+typedef struct {
+    const uint8_t *file_buf;
+    int32_t max_def_level;
+    int32_t num_rg;
+    int32_t num_pages;
+    int32_t num_data_pages;
+    int64_t total_rows;
+    int64_t total_bytes;
+    PageDesc *descs;
+    int32_t *data_page_ids;
+    RgDict *rg_dicts;
+    DecodedPage *pages;
+    int64_t *page_byte_base;
+    int64_t *out_offsets;
+    uint8_t *out_chars;
+    volatile int failed;
+} FastPqPlan;
+
+void pq_free_plan(void *vp) {
+    FastPqPlan *p = (FastPqPlan *)vp;
+    if (!p) return;
+    if (p->pages) {
+        for (int32_t i = 0; i < p->num_data_pages; i++) {
+            free(p->pages[i].uncomp);
+            free(p->pages[i].dict_idx);
+        }
+        free(p->pages);
+    }
+    if (p->rg_dicts) {
+        for (int32_t g = 0; g < p->num_rg; g++) {
+            free(p->rg_dicts[g].dict_buf);
+            free(p->rg_dicts[g].dict_ptrs);
+            free(p->rg_dicts[g].dict_lens);
+        }
+        free(p->rg_dicts);
+    }
+    free(p->page_byte_base);
+    free(p->descs);
+    free(p->data_page_ids);
+    free(p);
+}
+
+static void pq_decode_page_fn(void *ctx, int64_t idx) {
+    FastPqPlan *plan = (FastPqPlan *)ctx;
+    if (plan->failed) return;
+    PageDesc *pd = &plan->descs[plan->data_page_ids[idx]];
+    DecodedPage *out = &plan->pages[idx];
+    size_t payload_off = pd->data_offset;
+    size_t payload_comp = (size_t)pd->comp_size;
+    size_t ulen = (size_t)pd->uncomp_size;
+    size_t data_pos = 0;
+
+    if (pd->page_type == 3) {
+        size_t lvl = (size_t)pd->v2_rep_len + (size_t)pd->v2_def_len;
+        if (lvl > payload_comp || lvl > ulen) { plan->failed = 1; return; }
+        payload_off += lvl; payload_comp -= lvl; ulen -= lvl;
+        out->uncomp = (uint8_t *)malloc(ulen > 0 ? ulen : 1);
+        if (!out->uncomp) { plan->failed = 1; return; }
+        if (pd->is_snappy && pd->v2_is_compressed) {
+            size_t got = 0;
+            if (snappy_decompress(plan->file_buf + payload_off, payload_comp, out->uncomp, ulen, &got) != 0) {
+                plan->failed = 1; return;
+            }
+            ulen = got;
+        } else {
+            memcpy(out->uncomp, plan->file_buf + payload_off, payload_comp);
+            ulen = payload_comp;
+        }
+    } else {
+        out->uncomp = (uint8_t *)malloc(ulen > 0 ? ulen : 1);
+        if (!out->uncomp) { plan->failed = 1; return; }
+        if (pd->is_snappy) {
+            size_t got = 0;
+            if (snappy_decompress(plan->file_buf + payload_off, payload_comp, out->uncomp, ulen, &got) != 0) {
+                plan->failed = 1; return;
+            }
+            ulen = got;
+        } else {
+            memcpy(out->uncomp, plan->file_buf + payload_off, payload_comp);
+            ulen = payload_comp;
+        }
+        if (plan->max_def_level > 0) {
+            if (pd->def_enc != 3 || ulen < 4) { plan->failed = 1; return; }
+            uint32_t dlen;
+            memcpy(&dlen, out->uncomp, 4);
+            if (4 + (size_t)dlen > ulen) { plan->failed = 1; return; }
+            data_pos = 4 + (size_t)dlen;
+        }
+    }
+    out->data_pos = data_pos;
+    out->data_len = ulen;
+
+    if (pd->encoding == 0) {
+        size_t p = data_pos;
+        int64_t tb = 0;
+        for (int32_t r = 0; r < pd->num_values; r++) {
+            if (p + 4 > ulen) { plan->failed = 1; return; }
+            uint32_t sl;
+            memcpy(&sl, out->uncomp + p, 4);
+            p += 4 + sl;
+            if (p > ulen) { plan->failed = 1; return; }
+            tb += sl;
+        }
+        out->total_str_bytes = tb;
+    } else {
+        RgDict *gd = &plan->rg_dicts[pd->rg_idx];
+        if (!gd->dict_lens || data_pos >= ulen) { plan->failed = 1; return; }
+        int bw = out->uncomp[data_pos];
+        out->dict_idx = (int32_t *)malloc((size_t)pd->num_values * sizeof(int32_t));
+        if (!out->dict_idx) { plan->failed = 1; return; }
+        if (decode_rle_hybrid(out->uncomp + data_pos + 1, ulen - data_pos - 1, bw, pd->num_values, out->dict_idx) != 0) {
+            plan->failed = 1; return;
+        }
+        int64_t tb = 0;
+        for (int32_t r = 0; r < pd->num_values; r++) {
+            int32_t k = out->dict_idx[r];
+            if (k < 0 || k >= gd->dict_count) { plan->failed = 1; return; }
+            tb += gd->dict_lens[k];
+        }
+        out->total_str_bytes = tb;
+    }
+}
+
+static void pq_scatter_page_fn(void *ctx, int64_t idx) {
+    FastPqPlan *plan = (FastPqPlan *)ctx;
+    PageDesc *pd = &plan->descs[plan->data_page_ids[idx]];
+    DecodedPage *dp = &plan->pages[idx];
+    int64_t rbase = pd->row_base;
+    int64_t bcur = plan->page_byte_base[idx];
+    if (pd->encoding == 0) {
+        size_t p = dp->data_pos;
+        for (int32_t r = 0; r < pd->num_values; r++) {
+            uint32_t sl;
+            memcpy(&sl, dp->uncomp + p, 4);
+            p += 4;
+            plan->out_offsets[rbase + r] = bcur;
+            if (sl) memcpy(plan->out_chars + bcur, dp->uncomp + p, sl);
+            p += sl;
+            bcur += sl;
+        }
+    } else {
+        RgDict *gd = &plan->rg_dicts[pd->rg_idx];
+        for (int32_t r = 0; r < pd->num_values; r++) {
+            int32_t k = dp->dict_idx[r];
+            uint32_t sl = gd->dict_lens[k];
+            plan->out_offsets[rbase + r] = bcur;
+            if (sl) memcpy(plan->out_chars + bcur, gd->dict_ptrs[k], sl);
+            bcur += sl;
+        }
+    }
+}
+
+void *pq_plan_listoffset(
+    const uint8_t *file_buf,
+    int32_t num_rg,
+    const int64_t *rg_starts,
+    const int64_t *rg_ends,
+    const int32_t *rg_snappy,
+    int32_t max_def_level,
+    int32_t num_threads,
+    int64_t *out_total_rows,
+    int64_t *out_total_str_bytes
+) {
+    int32_t cap = 128, npages = 0, ndata = 0;
+    PageDesc *descs = (PageDesc *)malloc((size_t)cap * sizeof(PageDesc));
+    if (!descs) return NULL;
+    RgDict *rg_dicts = (RgDict *)calloc((size_t)num_rg, sizeof(RgDict));
+    if (!rg_dicts) { free(descs); return NULL; }
+    for (int32_t g = 0; g < num_rg; g++) rg_dicts[g].dict_page_idx = -1;
+
+    int64_t total_rows = 0;
+    for (int32_t g = 0; g < num_rg; g++) {
+        size_t pos = (size_t)rg_starts[g];
+        size_t end = (size_t)rg_ends[g];
+        int32_t is_snappy = rg_snappy[g];
+        if (is_snappy != 0 && is_snappy != 1) { free(descs); free(rg_dicts); return NULL; }
+        while (pos < end) {
+            if (npages == cap) {
+                cap *= 2;
+                PageDesc *nd = (PageDesc *)realloc(descs, (size_t)cap * sizeof(PageDesc));
+                if (!nd) { free(descs); free(rg_dicts); return NULL; }
+                descs = nd;
+            }
+            PageDesc *pd = &descs[npages];
+            if (parse_page_header(file_buf, end, &pos, pd) != 0) { free(descs); free(rg_dicts); return NULL; }
+            if (pd->comp_size < 0 || pd->uncomp_size < 0 || pd->data_offset + (size_t)pd->comp_size > end) {
+                free(descs); free(rg_dicts); return NULL;
+            }
+            pd->rg_idx = g;
+            pd->is_snappy = is_snappy;
+            if (pd->page_type == 2) {
+                if (rg_dicts[g].dict_page_idx >= 0) { free(descs); free(rg_dicts); return NULL; }
+                rg_dicts[g].dict_page_idx = npages;
+            } else if (pd->page_type == 0 || pd->page_type == 3) {
+                if (pd->page_type == 3 && pd->v2_num_nulls > 0) { free(descs); free(rg_dicts); return NULL; }
+                if (pd->encoding != 0 && pd->encoding != 8 && pd->encoding != 2) {
+                    free(descs); free(rg_dicts); return NULL;
+                }
+                pd->row_base = total_rows;
+                total_rows += pd->num_values;
+                ndata++;
+            }
+            pos = pd->data_offset + (size_t)pd->comp_size;
+            npages++;
+        }
+    }
+    if (ndata == 0 || total_rows <= 0) { free(descs); free(rg_dicts); return NULL; }
+
+    FastPqPlan *plan = (FastPqPlan *)calloc(1, sizeof(FastPqPlan));
+    plan->file_buf = file_buf;
+    plan->max_def_level = max_def_level;
+    plan->num_rg = num_rg;
+    plan->num_pages = npages;
+    plan->num_data_pages = ndata;
+    plan->total_rows = total_rows;
+    plan->descs = descs;
+    plan->rg_dicts = rg_dicts;
+    plan->data_page_ids = (int32_t *)malloc((size_t)ndata * sizeof(int32_t));
+    plan->pages = (DecodedPage *)calloc((size_t)ndata, sizeof(DecodedPage));
+    int32_t di = 0;
+    for (int32_t i = 0; i < npages; i++) {
+        if (descs[i].page_type == 0 || descs[i].page_type == 3) plan->data_page_ids[di++] = i;
+    }
+
+    for (int32_t g = 0; g < num_rg; g++) {
+        int32_t dpi = rg_dicts[g].dict_page_idx;
+        if (dpi < 0) continue;
+        PageDesc *dp = &descs[dpi];
+        uint8_t *dbuf = (uint8_t *)malloc((size_t)dp->uncomp_size > 0 ? (size_t)dp->uncomp_size : 1);
+        if (!dbuf) { pq_free_plan(plan); return NULL; }
+        rg_dicts[g].dict_buf = dbuf;
+        size_t ulen = (size_t)dp->uncomp_size;
+        if (dp->is_snappy) {
+            size_t got = 0;
+            if (snappy_decompress(file_buf + dp->data_offset, (size_t)dp->comp_size, dbuf, ulen, &got) != 0) {
+                pq_free_plan(plan); return NULL;
+            }
+            ulen = got;
+        } else {
+            memcpy(dbuf, file_buf + dp->data_offset, (size_t)dp->comp_size);
+            ulen = (size_t)dp->comp_size;
+        }
+        int32_t nv = dp->num_values;
+        rg_dicts[g].dict_count = nv;
+        rg_dicts[g].dict_ptrs = (const uint8_t **)malloc((size_t)nv * sizeof(uint8_t *));
+        rg_dicts[g].dict_lens = (uint32_t *)malloc((size_t)nv * sizeof(uint32_t));
+        size_t p = 0;
+        for (int32_t k = 0; k < nv; k++) {
+            if (p + 4 > ulen) { pq_free_plan(plan); return NULL; }
+            uint32_t sl;
+            memcpy(&sl, dbuf + p, 4);
+            p += 4;
+            if (p + sl > ulen) { pq_free_plan(plan); return NULL; }
+            rg_dicts[g].dict_ptrs[k] = dbuf + p;
+            rg_dicts[g].dict_lens[k] = sl;
+            p += sl;
+        }
+    }
+
+    plan->failed = 0;
+    parallel_for(ndata, num_threads, pq_decode_page_fn, plan);
+    if (plan->failed) { pq_free_plan(plan); return NULL; }
+
+    plan->page_byte_base = (int64_t *)malloc((size_t)(ndata + 1) * sizeof(int64_t));
+    int64_t bbase = 0;
+    for (int32_t i = 0; i < ndata; i++) {
+        plan->page_byte_base[i] = bbase;
+        bbase += plan->pages[i].total_str_bytes;
+    }
+    plan->page_byte_base[ndata] = bbase;
+    plan->total_bytes = bbase;
+    *out_total_rows = total_rows;
+    *out_total_str_bytes = bbase;
+    return (void *)plan;
+}
+
+void pq_scatter_listoffset(
+    void *vp,
+    int32_t num_threads,
+    int64_t *out_offsets,
+    uint8_t *out_chars
+) {
+    FastPqPlan *plan = (FastPqPlan *)vp;
+    plan->out_offsets = out_offsets;
+    plan->out_chars = out_chars;
+    parallel_for(plan->num_data_pages, num_threads, pq_scatter_page_fn, plan);
+    out_offsets[plan->total_rows] = plan->total_bytes;
+}
+
+/* ---------------- Exact TRL _pack_bfd (truncate) + Unpacked Finalizer ---------------- */
 
 typedef struct {
     int32_t len;
@@ -118,13 +676,7 @@ static void plan_chunk(
     }
     if (n == 0) {
         free(items);
-        out->chunk_bins = 0;
-        out->chunk_items = 0;
-        out->chunk_tokens = 0;
-        out->bin_offsets = NULL;
-        out->seqlen_offsets = NULL;
-        out->seq_lens = NULL;
-        out->ordered_docs = NULL;
+        memset(out, 0, sizeof(*out));
         return;
     }
     qsort(items, (size_t)n, sizeof(LenIdx), cmp_len_desc_idx_asc);
@@ -161,8 +713,7 @@ static void plan_chunk(
         int32_t node = 1;
         while (node < tree_n) {
             int32_t left = node << 1;
-            if (seg[left] >= length) node = left;
-            else node = left | 1;
+            node = (seg[left] >= length) ? left : (left | 1);
         }
         int32_t space = node - tree_n;
 
@@ -224,8 +775,7 @@ static void plan_chunk(
     out->seq_lens = (int32_t *)malloc((size_t)n * sizeof(int32_t));
     out->ordered_docs = (int32_t *)malloc((size_t)n * sizeof(int32_t));
 
-    int32_t tok_pos = 0;
-    int32_t it_pos = 0;
+    int32_t tok_pos = 0, it_pos = 0;
     out->bin_offsets[0] = 0;
     out->seqlen_offsets[0] = 0;
     for (int32_t b = 0; b < num_bins; b++) {
@@ -246,6 +796,23 @@ static void plan_chunk(
     free(item_next); free(item_doc); free(item_len);
 }
 
+typedef struct {
+    const int64_t *raw_offsets;
+    int64_t num_docs;
+    int32_t batch_rows;
+    int32_t seq_length;
+    int32_t add_eos;
+    ChunkPlan *plans;
+} PlanBfdCtx;
+
+static void plan_bfd_fn(void *ctx, int64_t c) {
+    PlanBfdCtx *p = (PlanBfdCtx *)ctx;
+    int64_t s = c * p->batch_rows;
+    int64_t e = s + p->batch_rows;
+    if (e > p->num_docs) e = p->num_docs;
+    plan_chunk(p->raw_offsets, s, e, p->seq_length, p->add_eos, &p->plans[c]);
+}
+
 void *plan_bfd(
     const int64_t *raw_offsets,
     int64_t num_docs,
@@ -257,19 +824,13 @@ void *plan_bfd(
     int64_t *out_num_items,
     int64_t *out_num_tokens
 ) {
-    if (num_threads > 0) omp_set_num_threads(num_threads);
     int64_t num_chunks = (num_docs + batch_rows - 1) / batch_rows;
     FullPlan *fp = (FullPlan *)calloc(1, sizeof(FullPlan));
     fp->num_chunks = num_chunks;
     fp->plans = (ChunkPlan *)calloc((size_t)num_chunks, sizeof(ChunkPlan));
 
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int64_t c = 0; c < num_chunks; c++) {
-        int64_t s = c * batch_rows;
-        int64_t e = s + batch_rows;
-        if (e > num_docs) e = num_docs;
-        plan_chunk(raw_offsets, s, e, seq_length, add_eos, &fp->plans[c]);
-    }
+    PlanBfdCtx ctx = { raw_offsets, num_docs, batch_rows, seq_length, add_eos, fp->plans };
+    parallel_for(num_chunks, num_threads, plan_bfd_fn, &ctx);
 
     fp->bin_base = (int64_t *)malloc((size_t)(num_chunks + 1) * sizeof(int64_t));
     fp->item_base = (int64_t *)malloc((size_t)(num_chunks + 1) * sizeof(int64_t));
@@ -290,6 +851,52 @@ void *plan_bfd(
     return (void *)fp;
 }
 
+typedef struct {
+    FullPlan *fp;
+    const int64_t *raw_offsets;
+    const uint32_t *raw_values;
+    int32_t seq_length;
+    int32_t add_eos;
+    int32_t eos_id;
+    int32_t *tokens;
+    int64_t *tok_offsets;
+    int32_t *seqlens;
+    int32_t *seqlen_offsets;
+} ScatterBfdCtx;
+
+static void scatter_bfd_fn(void *ctx, int64_t c) {
+    ScatterBfdCtx *sc = (ScatterBfdCtx *)ctx;
+    FullPlan *fp = sc->fp;
+    ChunkPlan *p = &fp->plans[c];
+    if (p->chunk_bins == 0) return;
+    int64_t bb = fp->bin_base[c];
+    int64_t ib = fp->item_base[c];
+    int64_t tb = fp->tok_base[c];
+
+    for (int32_t b = 0; b < p->chunk_bins; b++) {
+        sc->tok_offsets[bb + b + 1] = tb + p->bin_offsets[b + 1];
+        sc->seqlen_offsets[bb + b + 1] = (int32_t)(ib + p->seqlen_offsets[b + 1]);
+    }
+    memcpy(sc->seqlens + ib, p->seq_lens, (size_t)p->chunk_items * sizeof(int32_t));
+
+    int32_t *dst = sc->tokens + tb;
+    for (int32_t i = 0; i < p->chunk_items; i++) {
+        int32_t d = p->ordered_docs[i];
+        int32_t eff_len = p->seq_lens[i];
+        int64_t r0 = sc->raw_offsets[d];
+        int64_t rlen = sc->raw_offsets[d + 1] - r0;
+        if (sc->add_eos && rlen < sc->seq_length) {
+            memcpy(dst, sc->raw_values + r0, (size_t)rlen * sizeof(int32_t));
+            dst[rlen] = sc->eos_id;
+        } else {
+            memcpy(dst, sc->raw_values + r0, (size_t)eff_len * sizeof(int32_t));
+        }
+        dst += eff_len;
+    }
+    free(p->bin_offsets); free(p->seqlen_offsets);
+    free(p->seq_lens); free(p->ordered_docs);
+}
+
 void scatter_bfd(
     void *plan_ptr,
     const int64_t *raw_offsets,
@@ -303,45 +910,54 @@ void scatter_bfd(
     int32_t *seqlens,
     int32_t *seqlen_offsets
 ) {
-    if (num_threads > 0) omp_set_num_threads(num_threads);
     FullPlan *fp = (FullPlan *)plan_ptr;
     tok_offsets[0] = 0;
     seqlen_offsets[0] = 0;
 
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int64_t c = 0; c < fp->num_chunks; c++) {
-        ChunkPlan *p = &fp->plans[c];
-        if (p->chunk_bins == 0) continue;
-        int64_t bb = fp->bin_base[c];
-        int64_t ib = fp->item_base[c];
-        int64_t tb = fp->tok_base[c];
-
-        for (int32_t b = 0; b < p->chunk_bins; b++) {
-            tok_offsets[bb + b + 1] = tb + p->bin_offsets[b + 1];
-            seqlen_offsets[bb + b + 1] = (int32_t)(ib + p->seqlen_offsets[b + 1]);
-        }
-        memcpy(seqlens + ib, p->seq_lens, (size_t)p->chunk_items * sizeof(int32_t));
-
-        int32_t *dst = tokens + tb;
-        for (int32_t i = 0; i < p->chunk_items; i++) {
-            int32_t d = p->ordered_docs[i];
-            int32_t eff_len = p->seq_lens[i];
-            int64_t r0 = raw_offsets[d];
-            int64_t rlen = raw_offsets[d + 1] - r0;
-            if (add_eos && rlen < seq_length) {
-                memcpy(dst, raw_values + r0, (size_t)rlen * sizeof(int32_t));
-                dst[rlen] = eos_id;
-            } else {
-                memcpy(dst, raw_values + r0, (size_t)eff_len * sizeof(int32_t));
-            }
-            dst += eff_len;
-        }
-        free(p->bin_offsets); free(p->seqlen_offsets);
-        free(p->seq_lens); free(p->ordered_docs);
-    }
+    ScatterBfdCtx ctx = { fp, raw_offsets, raw_values, seq_length, add_eos, eos_id, tokens, tok_offsets, seqlens, seqlen_offsets };
+    parallel_for(fp->num_chunks, num_threads, scatter_bfd_fn, &ctx);
 
     free(fp->plans); free(fp->bin_base); free(fp->item_base); free(fp->tok_base);
     free(fp);
+}
+
+typedef struct {
+    const int64_t *raw_offsets;
+    const uint32_t *raw_values;
+    int32_t cap;
+    int32_t do_truncate;
+    int32_t add_eos;
+    int32_t eos_id;
+    const int64_t *out_offsets;
+    const int32_t *kept_docs;
+    int64_t num_kept;
+    int64_t chunk_sz;
+    int32_t *out_tokens;
+    int8_t *out_mask;
+} FinalizeCtx;
+
+static void finalize_chunk_fn(void *ctx, int64_t c) {
+    FinalizeCtx *fc = (FinalizeCtx *)ctx;
+    int64_t s = c * fc->chunk_sz;
+    int64_t e = s + fc->chunk_sz;
+    if (e > fc->num_kept) e = fc->num_kept;
+    for (int64_t k = s; k < e; k++) {
+        int32_t d = fc->kept_docs[k];
+        int64_t r0 = fc->raw_offsets[d];
+        int64_t rlen = fc->raw_offsets[d + 1] - r0;
+        if (fc->do_truncate && rlen > fc->cap) rlen = fc->cap;
+        int64_t dst_off = fc->out_offsets[k];
+        int32_t *dst = fc->out_tokens + dst_off;
+        memcpy(dst, fc->raw_values + r0, (size_t)rlen * sizeof(int32_t));
+        int64_t eff_len = rlen;
+        if (fc->add_eos) {
+            dst[rlen] = fc->eos_id;
+            eff_len = rlen + 1;
+        }
+        if (fc->out_mask != NULL) {
+            memset(fc->out_mask + dst_off, 1, (size_t)eff_len);
+        }
+    }
 }
 
 void finalize_unpacked(
@@ -359,27 +975,12 @@ void finalize_unpacked(
     int32_t *out_tokens,
     int8_t *out_mask
 ) {
-    if (num_threads > 0) omp_set_num_threads(num_threads);
+    (void)num_docs;
     int32_t cap = (do_truncate && add_eos) ? (max_length - 1) : max_length;
-
-    #pragma omp parallel for schedule(static)
-    for (int64_t k = 0; k < num_kept; k++) {
-        int32_t d = kept_docs[k];
-        int64_t r0 = raw_offsets[d];
-        int64_t rlen = raw_offsets[d + 1] - r0;
-        if (do_truncate && rlen > cap) rlen = cap;
-        int64_t dst_off = out_offsets[k];
-        int32_t *dst = out_tokens + dst_off;
-        memcpy(dst, raw_values + r0, (size_t)rlen * sizeof(int32_t));
-        int64_t eff_len = rlen;
-        if (add_eos) {
-            dst[rlen] = eos_id;
-            eff_len = rlen + 1;
-        }
-        if (out_mask != NULL) {
-            memset(out_mask + dst_off, 1, (size_t)eff_len);
-        }
-    }
+    int64_t chunk_sz = 2048;
+    int64_t nchunks = (num_kept + chunk_sz - 1) / chunk_sz;
+    FinalizeCtx ctx = { raw_offsets, raw_values, cap, do_truncate, add_eos, eos_id, out_offsets, kept_docs, num_kept, chunk_sz, out_tokens, out_mask };
+    parallel_for(nchunks, num_threads, finalize_chunk_fn, &ctx);
 }
 """
 
@@ -387,7 +988,7 @@ void finalize_unpacked(
 def _get_prefetch_pool() -> ThreadPoolExecutor:
     global _PREFETCH_POOL
     if _PREFETCH_POOL is None:
-        _PREFETCH_POOL = ThreadPoolExecutor(max_workers=2)
+        _PREFETCH_POOL = ThreadPoolExecutor(max_workers=3)
     return _PREFETCH_POOL
 
 
@@ -418,13 +1019,14 @@ def _load_bfd_lib_sync() -> ctypes.CDLL | None:
             with open(c_path, "w", encoding="utf-8") as f:
                 f.write(_C_SOURCE)
             subprocess.run(
-                ["gcc", "-O3", "-march=native", "-fopenmp", "-shared", "-fPIC", c_path, "-o", so_path],
+                ["gcc", "-O1", "-pthread", "-shared", "-fPIC", c_path, "-o", so_path],
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
             lib = ctypes.CDLL(so_path)
             lib.plan_bfd.restype = ctypes.c_void_p
+            lib.pq_plan_listoffset.restype = ctypes.c_void_p
             _BFD_LIB = lib
             return lib
         except Exception as exc:
@@ -436,7 +1038,7 @@ def _load_bfd_lib_sync() -> ctypes.CDLL | None:
                         os.unlink(p)
                     except OSError:
                         pass
-    logger.warning("Falling back from C/OpenMP BFD helper (%s)", last_exc)
+    logger.warning("Falling back from C/pthread fast helper (%s)", last_exc)
     _BFD_LIB_FAILED = True
     return None
 
@@ -449,8 +1051,100 @@ def _load_bfd_lib() -> ctypes.CDLL | None:
     return _load_bfd_lib_sync()
 
 
+def _read_parquet_column_listoffset(
+    parquet_path: str, text_field: str, num_threads: int
+) -> tuple[ak.Array, Any] | None:
+    """Decompress a non-null Parquet BYTE_ARRAY column in parallel into a contiguous Awkward ListOffsetArray.
+
+    Returns ``(ak_str, cleanup_fn)`` so the caller can defer freeing the page buffers until
+    ``gigatoken.encode_batch`` has already started on Rayon threads.
+    """
+    lib = _load_bfd_lib()
+    if lib is None:
+        return None
+    try:
+        pf = pq.ParquetFile(parquet_path)
+        col_idx = pf.schema_arrow.get_field_index(text_field)
+        if col_idx < 0:
+            return None
+        col_schema = pf.schema.column(col_idx)
+        if col_schema.physical_type != "BYTE_ARRAY" or col_schema.max_repetition_level != 0:
+            return None
+        max_def = col_schema.max_definition_level
+        n_rg = pf.metadata.num_row_groups
+        if n_rg <= 0:
+            return None
+
+        rg_starts = np.empty(n_rg, dtype=np.int64)
+        rg_ends = np.empty(n_rg, dtype=np.int64)
+        rg_snappy = np.empty(n_rg, dtype=np.int32)
+        for g in range(n_rg):
+            cc = pf.metadata.row_group(g).column(col_idx)
+            stats = cc.statistics
+            if stats is None or stats.null_count > 0:
+                return None
+            comp = cc.compression
+            if comp == "SNAPPY":
+                rg_snappy[g] = 1
+            elif comp == "UNCOMPRESSED":
+                rg_snappy[g] = 0
+            else:
+                return None
+            c_start = cc.dictionary_page_offset if cc.has_dictionary_page else cc.data_page_offset
+            if c_start is None or c_start < 0:
+                return None
+            rg_starts[g] = c_start
+            rg_ends[g] = c_start + cc.total_compressed_size
+
+        nt = max(1, num_threads)
+        with open(parquet_path, "rb") as f:
+            mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+            buf_arr = np.frombuffer(mm, dtype=np.uint8)
+            try:
+                tot_rows = ctypes.c_int64()
+                tot_bytes = ctypes.c_int64()
+                plan = lib.pq_plan_listoffset(
+                    ctypes.c_void_p(buf_arr.ctypes.data),
+                    ctypes.c_int32(n_rg),
+                    rg_starts.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    rg_ends.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    rg_snappy.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ctypes.c_int32(max_def),
+                    ctypes.c_int32(nt),
+                    ctypes.byref(tot_rows),
+                    ctypes.byref(tot_bytes),
+                )
+                if not plan:
+                    return None
+                nr = tot_rows.value
+                nb = tot_bytes.value
+                out_offsets = np.empty(nr + 1, dtype=np.int64)
+                out_chars = np.empty(nb, dtype=np.uint8)
+                lib.pq_scatter_listoffset(
+                    ctypes.c_void_p(plan),
+                    ctypes.c_int32(nt),
+                    out_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    out_chars.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                )
+            finally:
+                del buf_arr
+                mm.close()
+
+        ak_str = ak.Array(
+            ak.contents.ListOffsetArray(
+                ak.index.Index64(out_offsets),
+                ak.contents.NumpyArray(out_chars, parameters={"__array__": "char"}),
+                parameters={"__array__": "string"},
+            )
+        )
+        return ak_str, (lambda p=plan, l=lib: l.pq_free_plan(ctypes.c_void_p(p)))
+    except Exception as exc:
+        logger.debug("Fast parallel parquet read skipped (%s)", exc)
+        return None
+
+
 def start_background_prefetch(model_dir: str) -> Future[Any] | None:
-    """Kick off gigatoken tokenizer loading + C/OpenMP BFD helper compilation in background threads."""
+    """Kick off gigatoken tokenizer loading + C/pthread helper compilation in background threads."""
     global _BFD_LIB_FUTURE
     pool = _get_prefetch_pool()
     if _BFD_LIB is None and not _BFD_LIB_FAILED and _BFD_LIB_FUTURE is None:
@@ -538,10 +1232,7 @@ def _encode_text_to_flat_buffers(
     text_field: str,
     num_proc: int,
 ) -> tuple[np.ndarray, np.ndarray] | None:
-    """Encode all rows of ``text_field`` into contiguous ``(offsets: int64, values: uint32)`` buffers.
-
-    Returns ``None`` if neither gigatoken nor fast Rust backend is applicable.
-    """
+    """Encode all rows of ``text_field`` into contiguous ``(offsets: int64, values: uint32)`` buffers."""
     n_rows = len(dataset)
     if n_rows == 0:
         return np.zeros(1, dtype=np.int64), np.zeros(0, dtype=np.uint32)
@@ -550,7 +1241,6 @@ def _encode_text_to_flat_buffers(
     if col.null_count > 0:
         return None
 
-    # Sample a few rows across the dataset for bit-exact equivalence verification.
     sample_indices = sorted({0, min(1, n_rows - 1), n_rows // 2, n_rows - 1, *range(0, min(n_rows, 32), 4)})
     sample_texts = [col[i].as_py() for i in sample_indices]
 
@@ -574,7 +1264,6 @@ def _encode_text_to_flat_buffers(
         except Exception as exc:
             logger.debug("gigatoken fast path skipped (%s), trying HF encode_batch_fast", exc)
 
-    # Fallback: HF fast Rust tokenizer batched encode with Rayon threads.
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is not None and hasattr(backend, "encode_batch_fast"):
         prev_par = os.environ.get("TOKENIZERS_PARALLELISM")
@@ -632,7 +1321,7 @@ def fast_tokenize_text(
     kept_mask = raw_lens > 0
     kept_docs = np.flatnonzero(kept_mask).astype(np.int32)
     if len(kept_docs) == 0:
-        return None  # Let standard path raise the canonical empty-split diagnostic.
+        return None
 
     kept_lens = raw_lens[kept_docs].copy()
     if truncate:
@@ -648,6 +1337,7 @@ def fast_tokenize_text(
 
     out_tokens = np.empty(total_tokens, dtype=np.int32)
     mask_buf = np.empty(total_tokens, dtype=np.int8) if include_attention_mask else None
+
     lib = _load_bfd_lib()
     if lib is not None:
         mask_ptr = (
@@ -794,9 +1484,10 @@ def check_parquet_fast_eligible(parquet_path: str, text_field: str) -> int | Non
 
 
 def start_parquet_encode_async(
-    parquet_path: str, model_dir: str, text_field: str
+    parquet_path: str, model_dir: str, text_field: str, num_proc: int = 16
 ) -> Future[tuple[Any, Any] | None] | None:
-    """Overlap Rust tokenizer load + ParquetFileSource encoding + C/OpenMP helper build with HF tokenizer load."""
+    """Overlap C helper build + zero-scatter parallel Parquet Snappy read + Rust tokenizer load & encode
+    against HF AutoTokenizer loading on the main thread."""
     global _BFD_LIB_FUTURE
     if gigatoken is None or not os.path.isdir(model_dir):
         return None
@@ -804,12 +1495,26 @@ def start_parquet_encode_async(
     if _BFD_LIB is None and not _BFD_LIB_FAILED and _BFD_LIB_FUTURE is None:
         _BFD_LIB_FUTURE = pool.submit(_load_bfd_lib_sync)
 
+    # Start gigatoken.Tokenizer load in parallel with (gcc + parallel Snappy Parquet read)!
+    gt_fut = pool.submit(gigatoken.Tokenizer, model_dir)
+
     def _run() -> tuple[Any, Any] | None:
         try:
-            gt_tok = gigatoken.Tokenizer(model_dir)
-            ak_ids = gt_tok.encode_files(
-                gigatoken.ParquetFileSource([parquet_path], column=text_field), parallel=True
-            )
+            # Leave 1 core free for main-thread AutoTokenizer + gt_fut during Parquet decode
+            pq_threads = max(1, num_proc - 1)
+            pq_res = _read_parquet_column_listoffset(parquet_path, text_field, pq_threads)
+            gt_tok = gt_fut.result()
+            if pq_res is not None:
+                ak_str, cleanup_fn = pq_res
+                free_fut = pool.submit(cleanup_fn)
+                try:
+                    ak_ids = gt_tok.encode_batch(ak_str, parallel=True)
+                finally:
+                    free_fut.result()
+            else:
+                ak_ids = gt_tok.encode_files(
+                    gigatoken.ParquetFileSource([parquet_path], column=text_field), parallel=True
+                )
             return gt_tok, ak_ids
         except Exception as exc:
             logger.debug("Async parquet gigatoken encode skipped (%s)", exc)
@@ -849,9 +1554,17 @@ def fast_tokenize_and_pack_parquet_bfd(
         if not _gigatoken_matches_hf(tokenizer, gt_tok, []):
             return None
         if ak_ids is None:
-            ak_ids = gt_tok.encode_files(
-                gigatoken.ParquetFileSource([parquet_path], column=text_field), parallel=True
-            )
+            pq_res = _read_parquet_column_listoffset(parquet_path, text_field, num_proc)
+            if pq_res is not None:
+                ak_str, cleanup_fn = pq_res
+                try:
+                    ak_ids = gt_tok.encode_batch(ak_str, parallel=True)
+                finally:
+                    cleanup_fn()
+            else:
+                ak_ids = gt_tok.encode_files(
+                    gigatoken.ParquetFileSource([parquet_path], column=text_field), parallel=True
+                )
         raw_offsets = np.asarray(ak_ids.layout.offsets.data, dtype=np.int64)
         raw_values = np.asarray(ak_ids.layout.content.data, dtype=np.uint32)
         if len(raw_offsets) != num_rows + 1:
@@ -943,4 +1656,3 @@ def fast_save_dataset_dict(splits: dict[str, Dataset], output_dir: str) -> None:
         }
         with open(os.path.join(split_dir, "state.json"), "w", encoding="utf-8") as f:
             json.dump(state, f, indent=2)
-

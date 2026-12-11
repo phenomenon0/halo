@@ -369,6 +369,7 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
         fast_num_rows = None
         async_encode = None
         if fast_parquet_eligible:
+            from halo.data.pipeline.coordinated_map import resolve_map_num_proc
             from halo.data.preprocessed.fast_text_prep import (
                 check_parquet_fast_eligible,
                 start_parquet_encode_async,
@@ -376,7 +377,12 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
 
             fast_num_rows = check_parquet_fast_eligible(args.input, config.text_field)
             if fast_num_rows is not None:
-                async_encode = start_parquet_encode_async(args.input, config.model_name_or_path, config.text_field)
+                async_encode = start_parquet_encode_async(
+                    args.input,
+                    config.model_name_or_path,
+                    config.text_field,
+                    num_proc=resolve_map_num_proc(config.num_proc),
+                )
         tokenizer_or_processor = (
             load_vlm_processor(config)
             if config.is_vlm
