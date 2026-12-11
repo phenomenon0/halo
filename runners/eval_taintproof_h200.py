@@ -266,32 +266,91 @@ def _extract_choice_letter(text: str) -> str | None:
     return m2[-1].upper() if m2 else None
 
 
-def load_hf_transformers_model(model_path: str, attn_impl: str = "eager"):
+def load_hf_transformers_model(
+    model_path: str,
+    attn_impl: str = "eager",
+    revision: str = "",
+    chat_template: str = "",
+):
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    tok = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-    if tok.pad_token is None:
-        tok.pad_token = tok.eos_token
-    tok.padding_side = "left"
-    model = AutoModelForCausalLM.from_pretrained(
-        model_path,
-        torch_dtype=torch.bfloat16,
-        device_map="auto",
-        attn_implementation=attn_impl,
-        trust_remote_code=True,
+    from transformers import (
+        AutoConfig,
+        AutoModelForCausalLM,
+        AutoModelForImageTextToText,
+        AutoTokenizer,
     )
+
+    is_local = Path(model_path).exists()
+    kw: dict[str, Any] = {"trust_remote_code": True}
+    if revision and not is_local:
+        kw["revision"] = revision
+
+    cfg = AutoConfig.from_pretrained(model_path, **kw)
+    if type(cfg) in AutoModelForImageTextToText._model_mapping:
+        model_cls = AutoModelForImageTextToText
+    else:
+        model_cls = AutoModelForCausalLM
+
+    tok = AutoTokenizer.from_pretrained(model_path, **kw)
+    if chat_template and Path(chat_template).exists():
+        tok.chat_template = Path(chat_template).read_text(encoding="utf-8")
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token or "<|endoftext|>"
+    tok.padding_side = "left"
+    resolved_attn: Any = attn_impl
+    if getattr(cfg, "audio_config", None) is not None and attn_impl != "eager":
+        resolved_attn = {"text_config": attn_impl, "vision_config": attn_impl, "audio_config": "eager"}
+    try:
+        model = model_cls.from_pretrained(
+            model_path,
+            torch_dtype=torch.bfloat16,
+            device_map="auto",
+            attn_implementation=resolved_attn,
+            **kw,
+        )
+    except ValueError:
+        model = model_cls.from_pretrained(
+            model_path,
+            torch_dtype=torch.bfloat16,
+            device_map="auto",
+            attn_implementation="eager",
+            **kw,
+        )
     model.eval()
     return model, tok
 
 
+_GEMMA_THOUGHT_RE = re.compile(r"<\|channel>thought[\s\S]*?<channel\|>", re.I)
+
+
 def _decode_harmony_gen(tok, gen_ids) -> str:
     raw = tok.decode(gen_ids, skip_special_tokens=False)
-    # Extract final channel if gpt-oss harmony emitted analysis + final
-    marker = "<|channel|>final<|message|>"
-    if marker in raw:
-        raw = raw.split(marker, 1)[1]
-    for tok_s in ("<|return|>", "<|end|>", "<|endoftext|>", "<|pad|>"):
+    # 1. Extract final user-facing channel across multi-channel model families
+    if "<|channel|>final<|message|>" in raw:
+        raw = raw.split("<|channel|>final<|message|>", 1)[1]
+    elif "to=user<|message|>" in raw:
+        raw = raw.rsplit("to=user<|message|>", 1)[1]
+    elif "<|content_text|>" in raw:
+        raw = raw.rsplit("<|content_text|>", 1)[1]
+    # 2. Strip Gemma 4 thought channel blocks if present
+    raw = _GEMMA_THOUGHT_RE.sub("", raw)
+    # 3. Strip common family stop/control tokens
+    for tok_s in (
+        "<|return|>",
+        "<|end|>",
+        "<|endoftext|>",
+        "<|pad|>",
+        "<|eot|>",
+        "<|eom|>",
+        "<|end_of_text|>",
+        "<|start|>assistant",
+        "<turn|>",
+        "<eos>",
+        "</s>",
+        "<|im_end|>",
+        "<|end_message|>",
+        "<|content_model_end_sampling|>",
+    ):
         raw = raw.replace(tok_s, "")
     return raw.strip() or tok.decode(gen_ids, skip_special_tokens=True)
 
@@ -322,13 +381,14 @@ def generate_transformers_batch(
         idxs = order[chunk_idx : chunk_idx + bs]
         batch_prompts = [prompts[i] for i in idxs]
         torch.manual_seed(seed + chunk_idx)
-        inputs = tok(
+        raw_inputs = tok(
             batch_prompts,
             return_tensors="pt",
             padding=True,
             truncation=True,
             max_length=1792,
-        ).to(model.device)
+        )
+        inputs = {k: v.to(model.device) for k, v in raw_inputs.items() if k in ("input_ids", "attention_mask")}
         in_len = inputs["input_ids"].shape[1]
         gen_kwargs: dict[str, Any] = {
             "max_new_tokens": max_new_tokens,
@@ -528,16 +588,38 @@ def eval_one_model(
     return out
 
 
+def _resolve_eval_file(path: Path | None, default_repo: str = "jethrovic/taintproof-rl-v2-dataset") -> Path | None:
+    """Resolve local eval JSONL, falling back to public HF Hub dataset on a clean judge checkout (no token required)."""
+    if path is None:
+        return None
+    if path.exists():
+        return path
+    from huggingface_hub import hf_hub_download
+
+    candidates = [path.name, f"live_mined/{path.name}"]
+    for rel in candidates:
+        try:
+            dl = hf_hub_download(repo_id=default_repo, filename=rel, repo_type="dataset")
+            print(f"[eval] Resolved missing local file {path} -> {default_repo}:{rel}", flush=True)
+            return Path(dl)
+        except Exception:
+            continue
+    return path
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--backend", choices=["transformers", "baseten", "openrouter"], default="transformers")
     ap.add_argument("--base-model", default="unsloth/gpt-oss-20b-BF16")
+    ap.add_argument("--revision", default="")
+    ap.add_argument("--chat-template", default="")
     ap.add_argument("--sft-model", default="")
     ap.add_argument("--tuned-model", default="")
     ap.add_argument("--attn-impl", default="flash_attention_3")
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--test-file", type=Path, required=True)
     ap.add_argument("--extra-test-file", type=Path, default=None)
+    ap.add_argument("--dataset-repo", default="jethrovic/taintproof-rl-v2-dataset")
     ap.add_argument("--seeds", default="42,43,44")
     ap.add_argument("--gsm8k-n", type=int, default=100)
     ap.add_argument("--mmlu-n", type=int, default=100)
@@ -548,10 +630,12 @@ def main() -> None:
 
     env = _load_env_local()
     seeds = [int(x.strip()) for x in args.seeds.split(",") if x.strip()]
-    test_rows = [json.loads(line) for line in args.test_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    test_path = _resolve_eval_file(args.test_file, args.dataset_repo)
+    extra_path = _resolve_eval_file(args.extra_test_file, args.dataset_repo) if args.extra_test_file else None
+    test_rows = [json.loads(line) for line in test_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     extra_rows = (
-        [json.loads(line) for line in args.extra_test_file.read_text(encoding="utf-8").splitlines() if line.strip()]
-        if args.extra_test_file and args.extra_test_file.exists()
+        [json.loads(line) for line in extra_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        if extra_path and extra_path.exists()
         else []
     )
     judge_cfg = (env["OPENROUTER_API_KEY"], args.judge_model) if (args.judge_model and env.get("OPENROUTER_API_KEY")) else None
@@ -599,7 +683,12 @@ def main() -> None:
         import gc, torch
 
         def _eval_local(key: str, live_key: str, model_path: str) -> None:
-            m, tok = load_hf_transformers_model(model_path, args.attn_impl)
+            m, tok = load_hf_transformers_model(
+                model_path,
+                args.attn_impl,
+                revision=args.revision,
+                chat_template=args.chat_template,
+            )
             single_fn = lambda msgs, s, mt: generate_transformers(m, tok, msgs, s, mt)
             batch_fn = lambda ml, s, mt: generate_transformers_batch(m, tok, ml, s, mt, batch_size=args.batch_size)
             receipt[key] = eval_one_model(key, single_fn, test_rows, seeds, args.gsm8k_n, args.mmlu_n, batch_gen_fn=batch_fn)

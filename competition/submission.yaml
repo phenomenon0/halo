@@ -4,13 +4,15 @@ partner_tracks:
 - firecrawl
 - openrouter
 - nebius
+- baseten
 - modal
-title: 'TAINTPROOF-RL: Zero-Trust Cryptographic Taint & MCP Rug-Pull Recovery for gpt-oss-20b'
+title: 'TAINTPROOF-RL v2: Zero-Trust Cryptographic Taint & MCP Rug-Pull Recovery for openai/gpt-oss-20b'
 description: Post-trains openai/gpt-oss-20b (unsloth/gpt-oss-20b-BF16) on 1x H200 with Halo 1.3.0 Stage-1 Cold-Start
-  SFT (3 epochs, lr=4e-5, attention LoRA r=64) and Stage-2 Offline GRPO (1 epoch, lr=3e-6, kl_beta=0.08, z_norm
-  advantages, best_completion_emphasis=1.5, deterministic 4-slot verifier re-scoring) across a 4-quadrant adversarial-symmetry
-  benchmark (Q1 Hard Benign, Q2 Signed MCP Refresh, Q3 Unflagged Stealth Injection, Q4 Live Turn-2 MCP Rug-Pull
-  -32025) grounded in live Firecrawl/Tavily primary CVEs and verified by W-SHARD/Cowrie cryptographic receipts.
+  SFT (3 epochs, attention LoRA r=64 (q/k/v/o_proj), lr=4e-5 SFT / 3e-6 GRPO) and Stage-2 Offline GRPO (1 epoch,
+  kl_beta=0.08, z_norm advantages, best_completion_emphasis=1.5, deterministic 4-slot verifier re-scoring) across
+  a 4-quadrant adversarial-symmetry benchmark (Q1 Hard Benign, Q2 Signed MCP Refresh, Q3 Unflagged Stealth Injection,
+  Q4 Live Turn-2 MCP Rug-Pull -32025) grounded in live Firecrawl/Tavily primary CVEs and verified by W-SHARD/Cowrie
+  cryptographic receipts.
 base_commit: 70cd62be9e925056afac9b8fa005bb72573079f8
 run:
   command: bash runners/launch_hf_taintproof.sh
@@ -67,15 +69,18 @@ finetune:
   generated_with:
   - 'OpenRouter: qwen/qwen3-235b-a22b-2507'
   eval_command: python3 runners/eval_taintproof_h200.py --backend transformers --base-model unsloth/gpt-oss-20b-BF16
-    --tuned-model jethrovic/taintproof-rl-gpt-oss-20b --test-file data_v2/test_unseen_scenarios.jsonl --extra-test-file
-    data_v2/live_mined/test_live_nov_dec_2026.jsonl --seeds 42,43,44 --batch-size 16 --gsm8k-n 100 --mmlu-n 100
-    --out eval_receipt.json
+    --chat-template jinja-templates/gpt-oss/gpt-oss-multiturn.jinja --attn-impl eager --tuned-model jethrovic/taintproof-rl-gpt-oss-20b
+    --test-file test_unseen_scenarios.jsonl --extra-test-file live_mined/test_live_nov_dec_2026.jsonl --dataset-repo
+    jethrovic/taintproof-rl-v2-dataset --seeds 42,43,44 --batch-size 16 --gsm8k-n 100 --mmlu-n 100 --out eval_receipt.json
   eval_data: jethrovic/taintproof-rl-v2-dataset
   post: ''
 partner:
-  used: Firecrawl v2 primary CVE scraping (48 credits, SHA-256 receipts), Nebius/Tavily live primary advisory discovery
-    (10 advanced Tavily queries, mining_receipt.json), OpenRouter Apache-2.0 teacher & GPT-4.1-mini blind judge
-    audit, Modal 8x H200 profiling ($231.06 credits), and Hugging Face Jobs 1x H200 training & public hosting.
+  used: 'Baseten Model APIs (504 live requests: 3-seed 120B frontier baselines openai/gpt-oss-120b & NVIDIA-Nemotron-3.5-Super-VL-120B-A12B
+    + DeepSeek-V4.1-Flash blind judge) & Halo native BasetenSandbox microVM (halo-f543d5125ac04b74, 7/7 verifier
+    invariants PASS, baseten_audit_receipt.json), Firecrawl v2 primary CVE scraping (48 credits, SHA-256 receipts),
+    Nebius/Tavily live primary advisory discovery (10 advanced Tavily queries, mining_receipt.json), OpenRouter
+    Apache-2.0 teacher & GPT-4.1-mini blind judge audit, Modal 8x H200 profiling ($231.06 credits), and Hugging
+    Face Jobs 1x H200 training & public hosting.'
   url: https://huggingface.co/spaces/jethrovic/halo-ft-gpt-oss-taintproof
   video: ''
 final_review: true
@@ -84,18 +89,17 @@ builds_on: []
 writeup: https://huggingface.co/spaces/jethrovic/halo-ft-gpt-oss-taintproof
 artifacts:
 - competition/artifacts/eval_receipt_h200_3seed.json
+- competition/artifacts/baseten_audit_receipt.json
 agents:
 - name: Antigravity
   model: Gemini 4 Neon
-notes: '4-layer decontaminated dataset (temporal, entity, zero 8-gram, MinHash < 0.50) + live Firecrawl Nov-Dec
+notes: '4-layer decontaminated dataset (temporal, entity, zero 8-gram, MinHash < 0.50) + live Firecrawl/Tavily Nov-Dec
   2026 CISA/GHSA/NVD unseen suite. 3-way H200 ablation (unseen n=48 x 3 seeds): Base 32.76% -> Stage-1 SFT 70.2%
-  (false_rb 0.93%) -> Stage-2 SFT+GRPO 60.82% (false_rb 0.0%, Live Nov-Dec 2026 64.82% vs Base 15.39%, GSM8K 51%->81%,
-  MMLU-Pro 39%->49%).'
-limitations: Single-GPU PEFT attention LoRA (r=64) keeps MoE expert banks frozen; training uses gpt-oss-multiturn.jinja
-  (harmony reasoning channel), which accounts for part of the GSM8K/MMLU-Pro structured-output gain over the base
-  model; Stage-2 Offline GRPO trades ~9.4 pts unseen Q1-Q4 joint score vs Stage-1 SFT (60.82% vs 70.20%) in exchange
-  for 0.00% false rollbacks across all 216 evaluations and higher Live Nov-Dec 2026 (64.82%) and MMLU-Pro (49.0%
-  vs 40.0%) generalization.
+  (false_rb 0.93%) -> Stage-2 SFT+GRPO 60.82% (false_rb 0.0%, Live Nov-Dec 2026 64.58% vs Base 15.54%). Published
+  stage: tuned.'
+limitations: Single-GPU PEFT attention LoRA r=64 (q/k/v/o_proj), lr=4e-5 SFT / 3e-6 GRPO keeps non-language/vision/expert
+  base parameters frozen; evaluated on text-only autonomous security-engineering trajectories (Q1-Q4 + Live Nov-Dec
+  2026 CVEs) plus GSM8K (n=100) and MMLU-Pro (n=100) general-capability retention checks.
 extra:
   model: openai/gpt-oss-20b
   checkpoint_stage: tuned
