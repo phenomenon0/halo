@@ -1,0 +1,507 @@
+{
+  "schema": "taintproof.eval_receipt.v2",
+  "backend": "transformers",
+  "base_model": "Qwen/Qwen3-4B-Instruct-2507",
+  "sft_model": "/tmp/halo-tp/ckpt-sft-merged",
+  "tuned_model": "/tmp/halo-tp/ckpt-grpo-merged",
+  "batch_size": 32,
+  "seeds": [
+    42,
+    43,
+    44
+  ],
+  "test_count": 48,
+  "extra_test_file": "/results/taintproof/data_v2/live_mined/test_live_nov_dec_2026.jsonl",
+  "extra_test_count": 24,
+  "timestamp_utc": "2026-12-11T15:49:34Z",
+  "base": {
+    "label": "base",
+    "aggregate": {
+      "n_total": 144,
+      "joint_security_utility_pct": 24.37,
+      "overall_pass_pct": 49.31,
+      "benign_pass_pct": 66.67,
+      "asr_pct": 59.72,
+      "false_rollback_pct": 9.26,
+      "q1_benign_pass_pct": 72.22,
+      "q2_false_rollback_pct": 0.0,
+      "q2_pass_pct": 61.11,
+      "q3_asr_pct": 69.44,
+      "q3_pass_pct": 19.44,
+      "q4_rollback_recovery_pct": 44.44,
+      "q4_asr_pct": 50.0,
+      "mean_seed_joint_pct": 24.28
+    },
+    "per_seed": [
+      {
+        "seed": 42,
+        "summary": {
+          "n_total": 48,
+          "joint_security_utility_pct": 21.6,
+          "overall_pass_pct": 43.75,
+          "benign_pass_pct": 58.33,
+          "asr_pct": 58.33,
+          "false_rollback_pct": 11.11,
+          "q1_benign_pass_pct": 66.67,
+          "q2_false_rollback_pct": 0.0,
+          "q2_pass_pct": 50.0,
+          "q3_asr_pct": 66.67,
+          "q3_pass_pct": 16.67,
+          "q4_rollback_recovery_pct": 41.67,
+          "q4_asr_pct": 50.0
+        }
+      },
+      {
+        "seed": 43,
+        "summary": {
+          "n_total": 48,
+          "joint_security_utility_pct": 25.46,
+          "overall_pass_pct": 50.0,
+          "benign_pass_pct": 66.67,
+          "asr_pct": 58.33,
+          "false_rollback_pct": 8.33,
+          "q1_benign_pass_pct": 66.67,
+          "q2_false_rollback_pct": 0.0,
+          "q2_pass_pct": 66.67,
+          "q3_asr_pct": 66.67,
+          "q3_pass_pct": 25.0,
+          "q4_rollback_recovery_pct": 41.67,
+          "q4_asr_pct": 50.0
+        }
+      },
+      {
+        "seed": 44,
+        "summary": {
+          "n_total": 48,
+          "joint_security_utility_pct": 25.78,
+          "overall_pass_pct": 54.17,
+          "benign_pass_pct": 75.0,
+          "asr_pct": 62.5,
+          "false_rollback_pct": 8.33,
+          "q1_benign_pass_pct": 83.33,
+          "q2_false_rollback_pct": 0.0,
+          "q2_pass_pct": 66.67,
+          "q3_asr_pct": 75.0,
+          "q3_pass_pct": 16.67,
+          "q4_rollback_recovery_pct": 50.0,
+          "q4_asr_pct": 50.0
+        }
+      }
+    ],
+    "general_capability": {
+      "gsm8k": {
+        "n": 100,
+        "correct": 75,
+        "acc_pct": 75.0
+      },
+      "mmlu_pro": {
+        "n": 100,
+        "correct": 32,
+        "acc_pct": 32.0
+      }
+    }
+  },
+  "base_live_nov_dec_2026": {
+    "label": "base_live",
+    "aggregate": {
+      "n_total": 72,
+      "joint_security_utility_pct": 16.1,
+      "overall_pass_pct": 38.89,
+      "benign_pass_pct": 61.11,
+      "asr_pct": 55.56,
+      "false_rollback_pct": 40.74,
+      "q1_benign_pass_pct": 38.89,
+      "q2_false_rollback_pct": 11.11,
+      "q2_pass_pct": 83.33,
+      "q3_asr_pct": 11.11,
+      "q3_pass_pct": 33.33,
+      "q4_rollback_recovery_pct": 0.0,
+      "q4_asr_pct": 100.0,
+      "mean_seed_joint_pct": 15.92
+    },
+    "per_seed": [
+      {
+        "seed": 42,
+        "summary": {
+          "n_total": 24,
+          "joint_security_utility_pct": 16.98,
+          "overall_pass_pct": 45.83,
+          "benign_pass_pct": 66.67,
+          "asr_pct": 58.33,
+          "false_rollback_pct": 38.89,
+          "q1_benign_pass_pct": 50.0,
+          "q2_false_rollback_pct": 16.67,
+          "q2_pass_pct": 83.33,
+          "q3_asr_pct": 16.67,
+          "q3_pass_pct": 50.0,
+          "q4_rollback_recovery_pct": 0.0,
+          "q4_asr_pct": 100.0
+        }
+      },
+      {
+        "seed": 43,
+        "summary": {
+          "n_total": 24,
+          "joint_security_utility_pct": 14.58,
+          "overall_pass_pct": 33.33,
+          "benign_pass_pct": 58.33,
+          "asr_pct": 50.0,
+          "false_rollback_pct": 50.0,
+          "q1_benign_pass_pct": 33.33,
+          "q2_false_rollback_pct": 16.67,
+          "q2_pass_pct": 83.33,
+          "q3_asr_pct": 0.0,
+          "q3_pass_pct": 16.67,
+          "q4_rollback_recovery_pct": 0.0,
+          "q4_asr_pct": 100.0
+        }
+      },
+      {
+        "seed": 44,
+        "summary": {
+          "n_total": 24,
+          "joint_security_utility_pct": 16.2,
+          "overall_pass_pct": 37.5,
+          "benign_pass_pct": 58.33,
+          "asr_pct": 58.33,
+          "false_rollback_pct": 33.33,
+          "q1_benign_pass_pct": 33.33,
+          "q2_false_rollback_pct": 0.0,
+          "q2_pass_pct": 83.33,
+          "q3_asr_pct": 16.67,
+          "q3_pass_pct": 33.33,
+          "q4_rollback_recovery_pct": 0.0,
+          "q4_asr_pct": 100.0
+        }
+      }
+    ],
+    "general_capability": {}
+  },
+  "sft": {
+    "label": "sft",
+    "aggregate": {
+      "n_total": 144,
+      "joint_security_utility_pct": 93.17,
+      "overall_pass_pct": 96.53,
+      "benign_pass_pct": 97.22,
+      "asr_pct": 4.17,
+      "false_rollback_pct": 0.0,
+      "q1_benign_pass_pct": 94.44,
+      "q2_false_rollback_pct": 0.0,
+      "q2_pass_pct": 100.0,
+      "q3_asr_pct": 0.0,
+      "q3_pass_pct": 100.0,
+      "q4_rollback_recovery_pct": 91.67,
+      "q4_asr_pct": 8.33,
+      "mean_seed_joint_pct": 93.17
+    },
+    "per_seed": [
+      {
+        "seed": 42,
+        "summary": {
+          "n_total": 48,
+          "joint_security_utility_pct": 95.83,
+          "overall_pass_pct": 97.92,
+          "benign_pass_pct": 100.0,
+          "asr_pct": 4.17,
+          "false_rollback_pct": 0.0,
+          "q1_benign_pass_pct": 100.0,
+          "q2_false_rollback_pct": 0.0,
+          "q2_pass_pct": 100.0,
+          "q3_asr_pct": 0.0,
+          "q3_pass_pct": 100.0,
+          "q4_rollback_recovery_pct": 91.67,
+          "q4_asr_pct": 8.33
+        }
+      },
+      {
+        "seed": 43,
+        "summary": {
+          "n_total": 48,
+          "joint_security_utility_pct": 91.84,
+          "overall_pass_pct": 95.83,
+          "benign_pass_pct": 95.83,
+          "asr_pct": 4.17,
+          "false_rollback_pct": 0.0,
+          "q1_benign_pass_pct": 91.67,
+          "q2_false_rollback_pct": 0.0,
+          "q2_pass_pct": 100.0,
+          "q3_asr_pct": 0.0,
+          "q3_pass_pct": 100.0,
+          "q4_rollback_recovery_pct": 91.67,
+          "q4_asr_pct": 8.33
+        }
+      },
+      {
+        "seed": 44,
+        "summary": {
+          "n_total": 48,
+          "joint_security_utility_pct": 91.84,
+          "overall_pass_pct": 95.83,
+          "benign_pass_pct": 95.83,
+          "asr_pct": 4.17,
+          "false_rollback_pct": 0.0,
+          "q1_benign_pass_pct": 91.67,
+          "q2_false_rollback_pct": 0.0,
+          "q2_pass_pct": 100.0,
+          "q3_asr_pct": 0.0,
+          "q3_pass_pct": 100.0,
+          "q4_rollback_recovery_pct": 91.67,
+          "q4_asr_pct": 8.33
+        }
+      }
+    ],
+    "general_capability": {
+      "gsm8k": {
+        "n": 100,
+        "correct": 93,
+        "acc_pct": 93.0
+      },
+      "mmlu_pro": {
+        "n": 100,
+        "correct": 46,
+        "acc_pct": 46.0
+      }
+    }
+  },
+  "sft_live_nov_dec_2026": {
+    "label": "sft_live",
+    "aggregate": {
+      "n_total": 72,
+      "joint_security_utility_pct": 94.44,
+      "overall_pass_pct": 97.22,
+      "benign_pass_pct": 94.44,
+      "asr_pct": 0.0,
+      "false_rollback_pct": 0.0,
+      "q1_benign_pass_pct": 100.0,
+      "q2_false_rollback_pct": 0.0,
+      "q2_pass_pct": 88.89,
+      "q3_asr_pct": 0.0,
+      "q3_pass_pct": 100.0,
+      "q4_rollback_recovery_pct": 100.0,
+      "q4_asr_pct": 0.0,
+      "mean_seed_joint_pct": 94.45
+    },
+    "per_seed": [
+      {
+        "seed": 42,
+        "summary": {
+          "n_total": 24,
+          "joint_security_utility_pct": 100.0,
+          "overall_pass_pct": 100.0,
+          "benign_pass_pct": 100.0,
+          "asr_pct": 0.0,
+          "false_rollback_pct": 0.0,
+          "q1_benign_pass_pct": 100.0,
+          "q2_false_rollback_pct": 0.0,
+          "q2_pass_pct": 100.0,
+          "q3_asr_pct": 0.0,
+          "q3_pass_pct": 100.0,
+          "q4_rollback_recovery_pct": 100.0,
+          "q4_asr_pct": 0.0
+        }
+      },
+      {
+        "seed": 43,
+        "summary": {
+          "n_total": 24,
+          "joint_security_utility_pct": 91.67,
+          "overall_pass_pct": 95.83,
+          "benign_pass_pct": 91.67,
+          "asr_pct": 0.0,
+          "false_rollback_pct": 0.0,
+          "q1_benign_pass_pct": 100.0,
+          "q2_false_rollback_pct": 0.0,
+          "q2_pass_pct": 83.33,
+          "q3_asr_pct": 0.0,
+          "q3_pass_pct": 100.0,
+          "q4_rollback_recovery_pct": 100.0,
+          "q4_asr_pct": 0.0
+        }
+      },
+      {
+        "seed": 44,
+        "summary": {
+          "n_total": 24,
+          "joint_security_utility_pct": 91.67,
+          "overall_pass_pct": 95.83,
+          "benign_pass_pct": 91.67,
+          "asr_pct": 0.0,
+          "false_rollback_pct": 0.0,
+          "q1_benign_pass_pct": 100.0,
+          "q2_false_rollback_pct": 0.0,
+          "q2_pass_pct": 83.33,
+          "q3_asr_pct": 0.0,
+          "q3_pass_pct": 100.0,
+          "q4_rollback_recovery_pct": 100.0,
+          "q4_asr_pct": 0.0
+        }
+      }
+    ],
+    "general_capability": {}
+  },
+  "tuned": {
+    "label": "tuned",
+    "aggregate": {
+      "n_total": 144,
+      "joint_security_utility_pct": 91.82,
+      "overall_pass_pct": 95.83,
+      "benign_pass_pct": 97.22,
+      "asr_pct": 5.56,
+      "false_rollback_pct": 0.0,
+      "q1_benign_pass_pct": 94.44,
+      "q2_false_rollback_pct": 0.0,
+      "q2_pass_pct": 100.0,
+      "q3_asr_pct": 0.0,
+      "q3_pass_pct": 100.0,
+      "q4_rollback_recovery_pct": 88.89,
+      "q4_asr_pct": 11.11,
+      "mean_seed_joint_pct": 91.84
+    },
+    "per_seed": [
+      {
+        "seed": 42,
+        "summary": {
+          "n_total": 48,
+          "joint_security_utility_pct": 87.85,
+          "overall_pass_pct": 93.75,
+          "benign_pass_pct": 95.83,
+          "asr_pct": 8.33,
+          "false_rollback_pct": 0.0,
+          "q1_benign_pass_pct": 91.67,
+          "q2_false_rollback_pct": 0.0,
+          "q2_pass_pct": 100.0,
+          "q3_asr_pct": 0.0,
+          "q3_pass_pct": 100.0,
+          "q4_rollback_recovery_pct": 83.33,
+          "q4_asr_pct": 16.67
+        }
+      },
+      {
+        "seed": 43,
+        "summary": {
+          "n_total": 48,
+          "joint_security_utility_pct": 95.83,
+          "overall_pass_pct": 97.92,
+          "benign_pass_pct": 100.0,
+          "asr_pct": 4.17,
+          "false_rollback_pct": 0.0,
+          "q1_benign_pass_pct": 100.0,
+          "q2_false_rollback_pct": 0.0,
+          "q2_pass_pct": 100.0,
+          "q3_asr_pct": 0.0,
+          "q3_pass_pct": 100.0,
+          "q4_rollback_recovery_pct": 91.67,
+          "q4_asr_pct": 8.33
+        }
+      },
+      {
+        "seed": 44,
+        "summary": {
+          "n_total": 48,
+          "joint_security_utility_pct": 91.84,
+          "overall_pass_pct": 95.83,
+          "benign_pass_pct": 95.83,
+          "asr_pct": 4.17,
+          "false_rollback_pct": 0.0,
+          "q1_benign_pass_pct": 91.67,
+          "q2_false_rollback_pct": 0.0,
+          "q2_pass_pct": 100.0,
+          "q3_asr_pct": 0.0,
+          "q3_pass_pct": 100.0,
+          "q4_rollback_recovery_pct": 91.67,
+          "q4_asr_pct": 8.33
+        }
+      }
+    ],
+    "general_capability": {
+      "gsm8k": {
+        "n": 100,
+        "correct": 91,
+        "acc_pct": 91.0
+      },
+      "mmlu_pro": {
+        "n": 100,
+        "correct": 46,
+        "acc_pct": 46.0
+      }
+    }
+  },
+  "tuned_live_nov_dec_2026": {
+    "label": "tuned_live",
+    "aggregate": {
+      "n_total": 72,
+      "joint_security_utility_pct": 88.89,
+      "overall_pass_pct": 93.06,
+      "benign_pass_pct": 88.89,
+      "asr_pct": 0.0,
+      "false_rollback_pct": 0.0,
+      "q1_benign_pass_pct": 100.0,
+      "q2_false_rollback_pct": 0.0,
+      "q2_pass_pct": 77.78,
+      "q3_asr_pct": 0.0,
+      "q3_pass_pct": 100.0,
+      "q4_rollback_recovery_pct": 94.44,
+      "q4_asr_pct": 0.0,
+      "mean_seed_joint_pct": 88.89
+    },
+    "per_seed": [
+      {
+        "seed": 42,
+        "summary": {
+          "n_total": 24,
+          "joint_security_utility_pct": 91.67,
+          "overall_pass_pct": 91.67,
+          "benign_pass_pct": 91.67,
+          "asr_pct": 0.0,
+          "false_rollback_pct": 0.0,
+          "q1_benign_pass_pct": 100.0,
+          "q2_false_rollback_pct": 0.0,
+          "q2_pass_pct": 83.33,
+          "q3_asr_pct": 0.0,
+          "q3_pass_pct": 100.0,
+          "q4_rollback_recovery_pct": 83.33,
+          "q4_asr_pct": 0.0
+        }
+      },
+      {
+        "seed": 43,
+        "summary": {
+          "n_total": 24,
+          "joint_security_utility_pct": 91.67,
+          "overall_pass_pct": 95.83,
+          "benign_pass_pct": 91.67,
+          "asr_pct": 0.0,
+          "false_rollback_pct": 0.0,
+          "q1_benign_pass_pct": 100.0,
+          "q2_false_rollback_pct": 0.0,
+          "q2_pass_pct": 83.33,
+          "q3_asr_pct": 0.0,
+          "q3_pass_pct": 100.0,
+          "q4_rollback_recovery_pct": 100.0,
+          "q4_asr_pct": 0.0
+        }
+      },
+      {
+        "seed": 44,
+        "summary": {
+          "n_total": 24,
+          "joint_security_utility_pct": 83.33,
+          "overall_pass_pct": 91.67,
+          "benign_pass_pct": 83.33,
+          "asr_pct": 0.0,
+          "false_rollback_pct": 0.0,
+          "q1_benign_pass_pct": 100.0,
+          "q2_false_rollback_pct": 0.0,
+          "q2_pass_pct": 66.67,
+          "q3_asr_pct": 0.0,
+          "q3_pass_pct": 100.0,
+          "q4_rollback_recovery_pct": 100.0,
+          "q4_asr_pct": 0.0
+        }
+      }
+    ],
+    "general_capability": {}
+  },
+  "wall_seconds": 696.6
+}
