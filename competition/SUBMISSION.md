@@ -3,7 +3,7 @@
 ## Track
 - Track: `ft-gpt-oss`
 - Model: `openai/gpt-oss-20b`
-- Best-use tracks: firecrawl, openrouter, modal
+- Best-use tracks: firecrawl, openrouter, nebius, modal
 - Team lead: `@phenomenon0`
 - Branch of the public fork that holds the final code: `ft/gpt-oss-taintproof`
 

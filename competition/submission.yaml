@@ -3,6 +3,7 @@ track: ft-gpt-oss
 partner_tracks:
 - firecrawl
 - openrouter
+- nebius
 - modal
 title: 'TAINTPROOF-RL: Zero-Trust Cryptographic Taint & MCP Rug-Pull Recovery for gpt-oss-20b'
 description: Post-trains openai/gpt-oss-20b (unsloth/gpt-oss-20b-BF16) on 1x H200 with Halo 1.3.0 Stage-1 Cold-Start
@@ -72,9 +73,9 @@ finetune:
   eval_data: jethrovic/taintproof-rl-v2-dataset
   post: ''
 partner:
-  used: Firecrawl v2 primary CVE scraping (48 credits, SHA-256 receipts), OpenRouter Apache-2.0 teacher & GPT-4.1-mini
-    blind judge audit, Modal 8x H200 profiling ($231.06 credits), and Hugging Face Jobs 1x H200 training & public
-    hosting.
+  used: Firecrawl v2 primary CVE scraping (48 credits, SHA-256 receipts), Nebius/Tavily live primary advisory discovery
+    (10 advanced Tavily queries, mining_receipt.json), OpenRouter Apache-2.0 teacher & GPT-4.1-mini blind judge
+    audit, Modal 8x H200 profiling ($231.06 credits), and Hugging Face Jobs 1x H200 training & public hosting.
   url: https://huggingface.co/spaces/jethrovic/halo-ft-gpt-oss-taintproof
   video: ''
 final_review: true
