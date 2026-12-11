@@ -383,38 +383,51 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                     config.text_field,
                     num_proc=resolve_map_num_proc(config.num_proc),
                 )
-        tokenizer_or_processor = (
-            load_vlm_processor(config)
-            if config.is_vlm
-            else load_tokenizer(config, prefetch=(async_encode is None))
+        zero_double_parse_eligible = (
+            fast_num_rows is not None
+            and not config.is_vlm
+            and not config.trust_remote_code
+            and not config.pad_token
+            and os.path.isfile(os.path.join(config.model_name_or_path, "tokenizer.json"))
+            and os.path.isfile(os.path.join(config.model_name_or_path, "tokenizer_config.json"))
         )
+        tokenizer_or_processor = None
+        if not zero_double_parse_eligible:
+            tokenizer_or_processor = (
+                load_vlm_processor(config)
+                if config.is_vlm
+                else load_tokenizer(config, prefetch=(async_encode is None))
+            )
         fast_done = False
         if fast_num_rows is not None:
             from dataclasses import asdict
 
             from halo.data.pipeline.coordinated_map import resolve_map_num_proc
             from halo.data.preprocessed.fast_text_prep import (
-                fast_save_dataset_dict,
-                fast_tokenize_and_pack_parquet_bfd,
+                fast_tokenize_pack_and_save_parquet_bfd,
             )
             from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata
             from halo.data.preprocessed.shard_index import write_stamped_sidecar
 
-            fast_train = fast_tokenize_and_pack_parquet_bfd(
-                args.input,
-                tokenizer_or_processor,
-                text_field=config.text_field,
-                max_length=config.max_length,
-                append_eos=config.append_eos,
-                num_proc=resolve_map_num_proc(config.num_proc),
-                num_rows=fast_num_rows,
-                async_encode=async_encode,
-            )
-            if fast_train is not None:
-                try:
+            try:
+                fast_res = fast_tokenize_pack_and_save_parquet_bfd(
+                    args.input,
+                    tokenizer_or_processor,
+                    staged,
+                    model_dir=config.model_name_or_path,
+                    eos_override=config.eos_token,
+                    text_field=config.text_field,
+                    max_length=config.max_length,
+                    append_eos=config.append_eos,
+                    num_proc=resolve_map_num_proc(config.num_proc),
+                    num_rows=fast_num_rows,
+                    async_encode=async_encode,
+                )
+                if fast_res is not None:
+                    fast_n_train, fast_vocab_sz = fast_res
                     metadata = PreprocessedDatasetMetadata(
                         model_name=config.model_name_or_path,
-                        tokenizer_vocab_size=len(tokenizer_or_processor),
+                        tokenizer_vocab_size=fast_vocab_sz,
                         rendered_chat_template=None,
                         eos_token_ids=None,
                         final_turn_closer_ids=None,
@@ -425,19 +438,22 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                         is_vlm=False,
                         has_pixel_values=False,
                         num_shards=1,
-                        total_train_examples=len(fast_train),
+                        total_train_examples=fast_n_train,
                         total_test_examples=0,
                         config=asdict(config),
                     )
-                    fast_save_dataset_dict({"train": fast_train}, staged)
                     write_stamped_sidecar(os.path.join(staged, METADATA_FILE), metadata)
                     if output_type == "local":
                         publish_local_output(staged, destination)
                     fast_done = True
-                except BaseException:
-                    shutil.rmtree(staged, ignore_errors=True)
-                    raise
+            except BaseException:
+                shutil.rmtree(staged, ignore_errors=True)
+                raise
         if not fast_done:
+            if tokenizer_or_processor is None:
+                tokenizer_or_processor = (
+                    load_vlm_processor(config) if config.is_vlm else load_tokenizer(config, prefetch=False)
+                )
             dataset = load_input_dataset(args)
             require_declared_columns(dataset, config, args.input)
             try:
