@@ -367,8 +367,12 @@ def _glu_packed_bias_fwd_kernel(
             row = row0 + r
             mask = col_mask & (row < n_rows)
             row_ptr = gate_up_ptr + row * stride_row
-            gate = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32) + bias_g
-            up = tl.load(row_ptr + width + cols, mask=mask, other=0.0).to(tl.float32) + bias_u
+            gate = (tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32) + bias_g).to(
+                gate_up_ptr.dtype.element_ty
+            ).to(tl.float32)
+            up = (tl.load(row_ptr + width + cols, mask=mask, other=0.0).to(tl.float32) + bias_u).to(
+                gate_up_ptr.dtype.element_ty
+            ).to(tl.float32)
             if ACTIVATION == 0:
                 out = gate * tl.sigmoid(gate) * up
             elif ACTIVATION == 1:
@@ -388,8 +392,12 @@ def _glu_packed_bias_fwd_kernel(
             bias_g = tl.load(bias_base + cols, mask=mask, other=0.0).to(tl.float32)
             bias_u = tl.load(bias_base + width + cols, mask=mask, other=0.0).to(tl.float32)
             row_ptr = gate_up_ptr + row * stride_row
-            gate = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32) + bias_g
-            up = tl.load(row_ptr + width + cols, mask=mask, other=0.0).to(tl.float32) + bias_u
+            gate = (tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32) + bias_g).to(
+                gate_up_ptr.dtype.element_ty
+            ).to(tl.float32)
+            up = (tl.load(row_ptr + width + cols, mask=mask, other=0.0).to(tl.float32) + bias_u).to(
+                gate_up_ptr.dtype.element_ty
+            ).to(tl.float32)
             if ACTIVATION == 0:
                 out = gate * tl.sigmoid(gate) * up
             elif ACTIVATION == 1:
@@ -448,8 +456,12 @@ def _glu_packed_bias_bwd_kernel(
 
             for row in range(r_begin, r_end):
                 row_ptr = gate_up_ptr + row * stride_row
-                gate = tl.load(row_ptr + cols, mask=col_mask, other=0.0).to(tl.float32) + bias_g
-                up = tl.load(row_ptr + width + cols, mask=col_mask, other=0.0).to(tl.float32) + bias_u
+                gate = (tl.load(row_ptr + cols, mask=col_mask, other=0.0).to(tl.float32) + bias_g).to(
+                    gate_up_ptr.dtype.element_ty
+                ).to(tl.float32)
+                up = (tl.load(row_ptr + width + cols, mask=col_mask, other=0.0).to(tl.float32) + bias_u).to(
+                    gate_up_ptr.dtype.element_ty
+                ).to(tl.float32)
                 dout = tl.load(dout_ptr + row * stride_dout + cols, mask=col_mask, other=0.0).to(tl.float32)
 
                 if ACTIVATION == 0:
@@ -480,8 +492,8 @@ def _glu_packed_bias_bwd_kernel(
                 tl.store(drow_ptr + width + cols, dup, mask=col_mask)
 
                 if compute_dbias:
-                    acc_dg += dgate
-                    acc_du += dup
+                    acc_dg += dgate.to(dgate_up_ptr.dtype.element_ty).to(tl.float32)
+                    acc_du += dup.to(dgate_up_ptr.dtype.element_ty).to(tl.float32)
 
     if compute_dbias:
         out_base = partial_dbias_ptr + (pid_e * num_splits + pid_s) * (2 * width)

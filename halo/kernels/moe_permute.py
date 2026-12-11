@@ -460,7 +460,8 @@ def _gather_reduce_bias_fwd_kernel(
         eid = tl.load(eids_ptr + src_row, mask=valid, other=0).to(tl.int64)
         b = tl.load(bias_ptr + eid * stride_bias_e + cols, mask=mask, other=0.0).to(tl.float32)
         w = tl.load(weight_ptr + src_row, mask=valid, other=0.0).to(tl.float32)
-        acc += (vals + b) * w
+        yb = (vals + b).to(src_ptr.dtype.element_ty).to(tl.float32)
+        acc += yb * w
     tl.store(out_ptr + row * hidden + cols, acc, mask=col_mask)
 
 
@@ -510,10 +511,11 @@ def _weighted_bias_unpermute_bwd_kernel(
                 ge = g * w
                 tl.store(grad_expert_ptr + row * hidden + cols, ge, mask=col_mask)
                 if bias_grad:
-                    acc_db += ge
+                    acc_db += ge.to(grad_expert_ptr.dtype.element_ty).to(tl.float32)
                 if weight_grad:
                     y = tl.load(expert_out_ptr + row * stride_expert + cols, mask=col_mask, other=0.0).to(tl.float32)
-                    partial_dot = tl.sum(g * (y + bias_e), axis=0)
+                    yb = (y + bias_e).to(expert_out_ptr.dtype.element_ty).to(tl.float32)
+                    partial_dot = tl.sum(g * yb, axis=0)
                     tl.store(grad_weight_partial_ptr + row * col_blocks + pid_c, partial_dot)
 
     if bias_grad:
