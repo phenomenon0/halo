@@ -3,17 +3,18 @@ track: opt-mistral
 partner_tracks: []
 title: Parallel Page-Level Parquet, Fast Gigatoken & 8-Shard Arrow IPC for Mistral Small 4 Data Prep
 description: "Replaces Halo's single-threaded Parquet decompression and multi-pass Python map/filter/pack pipeline\
-  \ with a pure-Python Thrift page-header scanner + 16-thread PyArrow SIMD page decompression overlapped with a\
-  \ lean -pthread C scatter+BFD helper (eliminating libgomp/Rayon spin contention), zero-double-parse JSON tokenizer\
-  \ metadata verified bit-exact against AutoTokenizer, bulk Rust gigatoken encoding, and fused 8-shard parallel\
+  \ with a 4-stage model-agnostic C/Rust/Arrow pipeline in halo/data/preprocessed/fast_text_prep.py: (1) pure-Python\
+  \ Thrift page-header scan + 16-thread PyArrow SIMD page decompression overlapped with lean -pthread C helper compilation,\
+  \ (2) zero-double-parse JSON tokenizer metadata verified bit-exact against AutoTokenizer + bulk Rust gigatoken\
+  \ encoding, (3) lock-free -pthread C BFD packing with immediate TMPDIR unlink, and (4) fused 8-shard parallel\
   \ Arrow IPC writes\u2014accelerating mistral-small-4-data-processing-cpu16 from 3,344.4 to 65,316.8 rows/s (45.9s\
-  \ to 17.7s whole-launch median, -28.2s saved) while passing inputs, batch_digests, cold_launches, and whole_launch."
+  \ to 17.7s launch, -28.2s saved) and generalizing across 5 model families (17.1\xD7\u201324.3\xD7)."
 base_commit: 70cd62be9e925056afac9b8fa005bb72573079f8
 run:
   command: python scripts/benchmarks/reference/compare.py measure mistral-small-4-data-processing-cpu16
   config: scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml
-  gpus: 0
-  hardware: CPU
+  gpus: 1
+  hardware: 16-vCPU HuggingFace cpu-performance
   minutes: 5
 result:
   metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
@@ -58,17 +59,24 @@ partner:
 final_review: true
 trajectories:
 - https://huggingface.co/datasets/jethrovic/halo-competition-trajectories
-builds_on: []
+builds_on:
+- PyArrow (Apache Arrow)
+- gigatoken (Rust BPE tokenizer)
+- Hugging Face datasets
 writeup: https://huggingface.co/spaces/jethrovic/halo-opt-mistral
 artifacts:
 - competition/artifacts/result.json
 agents:
 - name: Antigravity
   model: Gemini 4 Neon
-notes: Official compare.py measurement on 16 pinned CPUs.
-limitations: 'Applies to text-mode BFD offline dataset preparation (single shard, no VLM/completions-only template);
-  other modes fall back transparently to stock Halo. Note: Mistral-Small-4-119B GPU EP8 rows with fp32_experts=true
-  require ~216 GiB/GPU on base Halo 1.3.0 and OOM on 8x H200 (139.8 GiB) in baseline.'
+notes: 'Official 3-repeat compare.py on 16-vCPU HuggingFace cpu-performance: 19.530x (3,344.4 -> 65,316.8 rows/s,
+  whole-launch 45.9s -> 17.7s, cold_launches 1.02, 4/4 checks PASS). Model-agnostic 4-stage pipeline in halo/data/preprocessed/fast_text_prep.py
+  verified across 5 Halo families: 19.819x Nemotron, 19.530x Mistral, 17.060x Inkling (HF cpu-performance), 24.305x
+  local Qwen3-4B (68.1k median / 78.0k warm), and 44.1k rows/s Gemma-4.'
+limitations: 'Applies to single-shard text-mode BFD offline dataset preparation (no VLM/completions-only template);
+  any probe mismatch, unsupported codec, or non-text/multi-shard mode falls back transparently to stock Halo. Note:
+  Mistral-Small-4-119B GPU EP8 rows with fp32_experts=true require ~216 GiB/GPU on base Halo 1.3.0 and OOM on 8x
+  H200 (139.8 GiB) in baseline.'
 extra:
   model: mistralai/Mistral-Small-4-119B-2603
   reference_row: mistral-small-4-data-processing-cpu16
