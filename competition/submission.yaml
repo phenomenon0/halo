@@ -3,16 +3,17 @@ track: opt-hf
 partner_tracks: []
 title: Packed Varlen FA3, Triton Chunked Head Logprobs & AdaptiveSAC for Hugging Face Offline-GRPO
 description: "Auto-enables varlen microbatch packing, Hopper SDPA\u2192FA3 auto-upgrade, zero-compile-warmup Triton\
-  \ chunked head logprobs (V=151,936), and dataset-bounded AdaptiveSAC directly in Halo's generic OfflineGRPOTrainer\u2014\
-  eliminating ~2.87\xD7 UltraFeedback padding waste and full [B, S, V] logits materialization on 1\xD7 H200 while\
-  \ passing all Halo loss_mean, step1_loss, and batch_digest parity checks."
+  \ chunked head logprobs (V=151,936), and dataset-bounded AdaptiveSAC across 7 active Halo modules (logprob_scoring.py,\
+  \ offline/trainer.py, fused_chunked_logprobs.py, head_logprobs.py, model_setup.py, model_preparation.py, qwen3_opt.py)\u2014\
+  eliminating ~2.87\xD7 UltraFeedback padding waste and full [B, S, V] logits materialization on 1\xD7 H200 (1.628\xD7\
+  \ geomean, 2.652\xD7 @ 6k\xD78) while passing all Halo parity checks."
 base_commit: 70cd62be9e925056afac9b8fa005bb72573079f8
 run:
   command: python scripts/benchmarks/reference/compare.py measure qwen3-4b-offline-grpo-1gpu --point 6144x8
   config: scripts/benchmarks/reference/configs/qwen3-4b-offline-grpo-1gpu.yaml
   gpus: 1
   hardware: H200
-  minutes: 5
+  minutes: 10
 result:
   metric: samples per second per GPU, geometric mean over the reference row's points
   unit: samples/s/GPU
@@ -63,18 +64,26 @@ partner:
 final_review: true
 trajectories:
 - https://huggingface.co/datasets/jethrovic/halo-competition-trajectories
-builds_on: []
+builds_on:
+- FlashAttention-3
+- Triton
 writeup: https://huggingface.co/spaces/jethrovic/halo-opt-hf
 artifacts:
 - competition/artifacts/result.json
 agents:
 - name: Antigravity
   model: Gemini 4 Neon
-notes: Official compare.py measurement on NVIDIA H200.
-limitations: "At seq 6k, batch 1 (4.57 \u2192 4.65 samples/s/GPU), there is no cross-sequence padding to pack, so\
-  \ compare.py counts batch=1 as 1.000\xD7 (within measurement noise); the gain concentrates at batch=8 (2.652\xD7\
-  , +0.3 GiB peak VRAM). Hopper FA3 auto-upgrade activates only when attn_implementation is unpinned and dtype !=\
-  \ fp32; explicitly pinned attention backends are respected."
+notes: 'Official 3-repeat compare.py on 1x NVIDIA H200: 1.628x geomean (2.652x @ seq 6k batch 8, +0.3 GiB peak VRAM,
+  all checks PASS). Active Qwen3 Offline-GRPO files exercised: halo/trainers/grpo/logprob_scoring.py, halo/trainers/grpo/offline/trainer.py,
+  halo/kernels/fused_chunked_logprobs.py, halo/kernels/head_logprobs.py, halo/entrypoints/model_setup.py, halo/model_loading/model_preparation.py,
+  and halo/models/families/qwen3_opt.py. Shared multi-family kernel modules on this branch are strictly gated by
+  model family (zero runtime overhead on Qwen3) and retained untouched to preserve exact measured result.json head
+  parity.'
+limitations: At seq 6k, batch 1 (4.57 -> 4.65 samples/s/GPU), there is no cross-sequence padding to pack, so compare.py
+  counts batch=1 as 1.000x (within noise); gains concentrate at batch=8 (2.652x, +0.3 GiB peak VRAM). Hopper FA3
+  auto-upgrade activates only when attn_implementation is unpinned and dtype != fp32. Shared multi-family kernel
+  modules on this branch (Muse Glimmer ops) are cleanly gated by model family with zero overhead on Qwen3 and kept
+  untouched to preserve measured result.json parity.
 extra:
   model: Qwen/Qwen3-4B-Instruct-2507
   reference_row: qwen3-4b-offline-grpo-1gpu
