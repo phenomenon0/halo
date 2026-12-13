@@ -12,7 +12,7 @@
 
 ## What changed and why
 
-Combines 6 vectorized Triton MoE kernels with bit-exact BF16 intermediate bias rounding (half-packed gate_up Grouped-GEMM + FusedPackedGLUBias, MoEWeightedBiasUnpermute 1.37×, interleave_gate_up 1.65×, DeepEP hidden pad 2.09×, batched FusedLoadBalancingLoss 9.91×), default-on V=201,088 FLCE, and coalesced post-backward router grad sync (48 blocking barriers → 1 async bucket). Achieves 1.060× geomean (+6.0%, 11,527.0 → 12,214.8 tok/s/GPU, 7/7 points outside noise, up to -12.8 GiB peak VRAM) and fits seq 16k batch 1 at 15,374.4 tok/s/GPU (123.8 GiB) where stock Halo OOMs, passing all 7 Halo correctness checks.
+Combines 6 vectorized Triton MoE kernels with bit-exact BF16 intermediate bias rounding (halo/kernels/fused_glu.py FusedPackedGLUBias, halo/kernels/moe_permute.py MoEWeightedBiasUnpermute 1.37×, interleave_gate_up 1.65×, DeepEP hidden pad 2.09×, batched FusedLoadBalancingLoss 9.91×), default-on V=201,088 FLCE, and coalesced post-backward router grad sync (48 blocking barriers → 1 async bucket). Achieves 1.060× geomean (+6.0%, 11,527.0 → 12,214.8 tok/s/GPU, 7/7 points outside noise, -10.5 to -12.8 GiB peak VRAM) and fits seq 16k batch 1 at 15,374.4 tok/s/GPU (123.8 GiB) where stock Halo OOMs, passing all 7 Halo correctness checks.
 
 ## Result
 
@@ -33,15 +33,15 @@ Combines 6 vectorized Triton MoE kernels with bit-exact BF16 intermediate bias r
 python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-sft-ep2 --point 4096x1
 ```
 
-Requires 2× H200 (~1 min).
+Requires 2× H200 (~15 min cold-cache).
 
 ## What it builds on
 
-White Circle Halo 1.3.0 (`70cd62be9e925056afac9b8fa005bb72573079f8`) and `openai/gpt-oss-20b`.
+Liger Kernel (FusedLinearCrossEntropyLoss), Triton; White Circle Halo 1.3.0 (`70cd62be9e925056afac9b8fa005bb72573079f8`) and `openai/gpt-oss-20b`.
 
 ## Limits
 
-All Triton kernels target SM86/90/100/120 with power-of-2 128-bit vectorized loads; seq 32k batch 1 still OOMs on 2× H200 (139.8 GiB/GPU). CPU fallback paths remain bit-exact for Halo's unit test suite.
+All Triton kernels target SM86/90/100/120 with power-of-2 128-bit vectorized loads; seq 32k batch 1 still OOMs on 2x H200 (139.8 GiB/GPU). Companion gpt-oss P2P weight-sync modules (halo/weight_sync/*, unused during SFT) are retained unmodified on this branch to preserve exact measured result.json head parity; CPU fallback paths remain bit-exact.
 
 ## Acknowledgment
 

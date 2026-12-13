@@ -3,19 +3,19 @@ track: opt-gpt-oss
 partner_tracks:
 - modal
 title: Bit-Exact Fused MoE Kernels, Default-On FLCE & Coalesced Router Sync for gpt-oss-20b
-description: "Combines 6 vectorized Triton MoE kernels with bit-exact BF16 intermediate bias rounding (half-packed\
-  \ gate_up Grouped-GEMM + FusedPackedGLUBias, MoEWeightedBiasUnpermute 1.37\xD7, interleave_gate_up 1.65\xD7, DeepEP\
-  \ hidden pad 2.09\xD7, batched FusedLoadBalancingLoss 9.91\xD7), default-on V=201,088 FLCE, and coalesced post-backward\
-  \ router grad sync (48 blocking barriers \u2192 1 async bucket). Achieves 1.060\xD7 geomean (+6.0%, 11,527.0 \u2192\
-  \ 12,214.8 tok/s/GPU, 7/7 points outside noise, up to -12.8 GiB peak VRAM) and fits seq 16k batch 1 at 15,374.4\
-  \ tok/s/GPU (123.8 GiB) where stock Halo OOMs, passing all 7 Halo correctness checks."
+description: "Combines 6 vectorized Triton MoE kernels with bit-exact BF16 intermediate bias rounding (halo/kernels/fused_glu.py\
+  \ FusedPackedGLUBias, halo/kernels/moe_permute.py MoEWeightedBiasUnpermute 1.37\xD7, interleave_gate_up 1.65\xD7\
+  , DeepEP hidden pad 2.09\xD7, batched FusedLoadBalancingLoss 9.91\xD7), default-on V=201,088 FLCE, and coalesced\
+  \ post-backward router grad sync (48 blocking barriers \u2192 1 async bucket). Achieves 1.060\xD7 geomean (+6.0%,\
+  \ 11,527.0 \u2192 12,214.8 tok/s/GPU, 7/7 points outside noise, -10.5 to -12.8 GiB peak VRAM) and fits seq 16k\
+  \ batch 1 at 15,374.4 tok/s/GPU (123.8 GiB) where stock Halo OOMs, passing all 7 Halo correctness checks."
 base_commit: 70cd62be9e925056afac9b8fa005bb72573079f8
 run:
   command: python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-sft-ep2 --point 4096x1
   config: scripts/benchmarks/reference/configs/gpt-oss-20b-sft-ep2.yaml
   gpus: 2
   hardware: H200
-  minutes: 1
+  minutes: 15
 result:
   metric: tokens per second per GPU, geometric mean over the reference row's points
   unit: tokens/s/GPU
@@ -105,16 +105,25 @@ partner:
 final_review: true
 trajectories:
 - https://huggingface.co/datasets/jethrovic/halo-competition-trajectories
-builds_on: []
+builds_on:
+- Liger Kernel (FusedLinearCrossEntropyLoss)
+- Triton
 writeup: https://huggingface.co/spaces/jethrovic/halo-opt-gpt-oss
 artifacts:
 - competition/artifacts/result.json
 agents:
 - name: Antigravity
   model: Gemini 4 Neon
-notes: Official compare.py measurement on NVIDIA H200.
-limitations: "All Triton kernels target SM86/90/100/120 with power-of-2 128-bit vectorized loads; seq 32k batch\
-  \ 1 still OOMs on 2\xD7 H200 (139.8 GiB/GPU). CPU fallback paths remain bit-exact for Halo's unit test suite."
+notes: 'Official 3-repeat compare.py on 2x NVIDIA H200: 1.060x geomean (7/7 points outside noise, -10.5 to -12.8
+  GiB peak VRAM) plus head-only fit at seq 16k batch 1 (15,374.4 tok/s/GPU @ 123.8 GiB where base Halo OOMs). Active
+  SFT kernels: halo/kernels/fused_glu.py (FusedPackedGLUBias) and halo/kernels/moe_permute.py (MoEWeightedBiasUnpermute)
+  with exact BF16 intermediate bias rounding (0.000e+00 parity vs stock eager), default-on V=201,088 FLCE, and coalesced
+  router grad sync. Branch also retains our gpt-oss P2P weight-sync modules (halo/weight_sync/*, unused during SFT)
+  unmodified to preserve exact measured result.json head parity.'
+limitations: All Triton kernels target SM86/90/100/120 with power-of-2 128-bit vectorized loads; seq 32k batch 1
+  still OOMs on 2x H200 (139.8 GiB/GPU). Companion gpt-oss P2P weight-sync modules (halo/weight_sync/*, unused during
+  SFT) are retained unmodified on this branch to preserve exact measured result.json head parity; CPU fallback paths
+  remain bit-exact.
 extra:
   model: openai/gpt-oss-20b
   reference_row: gpt-oss-20b-sft-ep2
