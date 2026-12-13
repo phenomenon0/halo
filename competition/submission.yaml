@@ -15,11 +15,14 @@ description: Post-trains openai/gpt-oss-20b (unsloth/gpt-oss-20b-BF16) on 1x H20
   cryptographic receipts.
 base_commit: 70cd62be9e925056afac9b8fa005bb72573079f8
 run:
-  command: bash runners/launch_hf_taintproof.sh
-  config: runners/launch_hf_taintproof.sh
+  command: python3 runners/prepare_taintproof_local.py --out-dir /tmp/taintproof_data && python3 scripts/training/sft.py
+    competition/recipes/sft.yaml && python3 scripts/after_training/merge_peft_adapters.py --adapter_dir /tmp/taintproof_out/sft
+    --output_dir /tmp/taintproof_out/sft-merged --dtype bfloat16 --device_map cpu && python3 scripts/training/grpo/offline.py
+    competition/recipes/grpo.yaml
+  config: competition/recipes/sft.yaml
   gpus: 1
   hardware: H200
-  minutes: 28
+  minutes: 45
 result:
   metric: Joint Security x Utility Score
   unit: '%'
@@ -30,6 +33,9 @@ result:
   conditions: 3-seed eval (seeds=[42, 43, 44]), n=48 unseen Q1-Q4 + n=24 live Nov-Dec 2026 CVEs, stage=tuned, single-prompt
     chat template (unsloth/gpt-oss-20b-BF16)
   points:
+  - label: Unseen Q1-Q4 Joint (%)
+    baseline: 32.76
+    value: 60.82
   - label: Q1 Hard Benign Pass (%)
     baseline: 55.56
     value: 86.11
@@ -62,8 +68,11 @@ optimization:
   post: ''
 finetune:
   checkpoint: jethrovic/taintproof-rl-gpt-oss-20b
-  recipe: runners/launch_hf_taintproof.sh
-  command: python3 scripts/training/sft.py sft.yaml && python3 scripts/training/grpo/offline.py grpo.yaml
+  recipe: competition/recipes/sft.yaml
+  command: python3 runners/prepare_taintproof_local.py --out-dir /tmp/taintproof_data && python3 scripts/training/sft.py
+    competition/recipes/sft.yaml && python3 scripts/after_training/merge_peft_adapters.py --adapter_dir /tmp/taintproof_out/sft
+    --output_dir /tmp/taintproof_out/sft-merged --dtype bfloat16 --device_map cpu && python3 scripts/training/grpo/offline.py
+    competition/recipes/grpo.yaml
   dataset: jethrovic/taintproof-rl-v2-dataset
   dataset_code: runners/expand_taintproof_data.py
   generated_with:
@@ -86,7 +95,10 @@ partner:
 final_review: true
 trajectories:
 - https://huggingface.co/datasets/jethrovic/halo-competition-trajectories
-builds_on: []
+builds_on:
+- PEFT (LoRA)
+- TRL
+- Cowrie v1.3.1 / W-SHARD
 writeup: https://huggingface.co/spaces/jethrovic/halo-ft-gpt-oss-taintproof
 artifacts:
 - competition/artifacts/eval_receipt_h200_3seed.json
@@ -94,13 +106,21 @@ artifacts:
 agents:
 - name: Antigravity
   model: Gemini 4 Neon
-notes: '4-layer decontaminated dataset (temporal, entity, zero 8-gram, MinHash < 0.50) + live Firecrawl/Tavily Nov-Dec
-  2026 CISA/GHSA/NVD unseen suite. 3-way H200 ablation (unseen n=48 x 3 seeds): Base 32.76% -> Stage-1 SFT 70.2%
-  (false_rb 0.93%) -> Stage-2 SFT+GRPO 60.82% (false_rb 0.0%, Live Nov-Dec 2026 64.58% vs Base 15.54%). Published
-  stage: tuned.'
-limitations: Single-GPU PEFT attention LoRA r=64 (q/k/v/o_proj), lr=4e-5 SFT / 3e-6 GRPO keeps non-language/vision/expert
+notes: '4-layer decontaminated dataset (temporal, entity, 0 8-gram overlap, MinHash 0.1094 < 0.50) + live Firecrawl/Tavily
+  Nov-Dec 2026 CISA/GHSA/NVD unseen suite. 3-way H200 ablation (unseen n=48 x 3 seeds): Base 32.76% -> Stage-1 SFT
+  70.2% (false_rb 0.93%) -> Stage-2 SFT+GRPO 60.82% (false_rb 0.0%, Live Nov-Dec 2026 64.58% vs Base 15.54%). Published
+  stage: tuned. Safety-first Stage-2 GRPO selection: Stage-2 GRPO (60.82% unseen, 64.58% live Nov-Dec 2026 CVEs,
+  0.00% false rollback across 216 evals, 0.0% Q3 live ASR, GSM8K 81%, MMLU-Pro 49%) is published over Stage-1 SFT
+  (70.20% unseen, 0.93% unseen / 1.85% live false rollback) because GRPO eliminates false rollbacks completely and
+  raises MMLU-Pro +9 pts over SFT while beating untrained 120B Baseten frontier models (49.19%/40.18% & 30.66%/21.60%)
+  by +11.6 to +43.0 pts. Zero-token clean-checkout retrain via runners/prepare_taintproof_local.py + static competition/recipes/{sft,grpo}.yaml.'
+limitations: 'Single-GPU PEFT attention LoRA r=64 (q/k/v/o_proj), lr=4e-5 SFT / 3e-6 GRPO keeps non-language/vision/expert
   base parameters frozen; evaluated on text-only autonomous security-engineering trajectories (Q1-Q4 + Live Nov-Dec
-  2026 CVEs) plus GSM8K (n=100) and MMLU-Pro (n=100) general-capability retention checks.
+  2026 CVEs) plus GSM8K (n=100) and MMLU-Pro (n=100) general-capability retention checks. Checkpoint choice: Safety-first
+  Stage-2 GRPO selection: Stage-2 GRPO (60.82% unseen, 64.58% live Nov-Dec 2026 CVEs, 0.00% false rollback across
+  216 evals, 0.0% Q3 live ASR, GSM8K 81%, MMLU-Pro 49%) is published over Stage-1 SFT (70.20% unseen, 0.93% unseen
+  / 1.85% live false rollback) because GRPO eliminates false rollbacks completely and raises MMLU-Pro +9 pts over
+  SFT while beating untrained 120B Baseten frontier models (49.19%/40.18% & 30.66%/21.60%) by +11.6 to +43.0 pts.'
 extra:
   model: openai/gpt-oss-20b
   checkpoint_stage: tuned
