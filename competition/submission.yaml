@@ -84,7 +84,8 @@ partner:
   url: https://huggingface.co/spaces/jethrovic/halo-ft-gpt-oss-taintproof
   video: ''
 final_review: true
-trajectories: []
+trajectories:
+- https://huggingface.co/datasets/jethrovic/halo-competition-trajectories
 builds_on: []
 writeup: https://huggingface.co/spaces/jethrovic/halo-ft-gpt-oss-taintproof
 artifacts:
