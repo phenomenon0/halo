@@ -1,45 +1,41 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: `opt-nemotron`
+- Model: `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16`
+- Category (optimization tracks): `data-processing`
+- Reference row (optimization tracks): `nemotron-3.5-lightning-data-processing-cpu16`
+- Best-use tracks: none
+- Team lead: `@phenomenon0`
+- Branch of the public fork that holds the final code: `opt/nemotron-data-prep`
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Replaces Halo's single-threaded Parquet decompression and multi-pass Python map/filter/pack pipeline with a pure-Python Thrift page-header scanner + 16-thread PyArrow SIMD page decompression overlapped with a lean -pthread C scatter+BFD helper, zero-double-parse JSON tokenizer metadata verified bit-exact against AutoTokenizer, bulk Rust gigatoken encoding, and fused 8-shard parallel Arrow IPC writes—accelerating nemotron-3.5-lightning-data-processing-cpu16 from 3,366.1 to 66,711.1 rows/s (45.5s to 17.3s whole-launch median, -28.2s saved) while passing inputs, batch_digests, cold_launches, and whole_launch.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+- Headline (`rows per second over the whole pinned text sample, on 16 pinned CPUs`, `rows/s`): baseline `3366.1` -> head `66711.1`
+- Conditions: 16 pinned CPUs, model `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16`, seed `n/a (CPU row)`, repeats `3` (reference row nemotron-3.5-lightning-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved repeats per side, base 70cd62be9e925056afac9b8fa005bb72573079f8, gain 19.8185 (+1881.85%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the head's warm-up launch: whole sample 45.5/17.3, 17.3. Seconds the head's median saves in the clock and from launch to exit: whole sample 28.2/28.2. The head's warm-up launch in the clock over its measured median: whole sample 0.99. CPU seconds in the c (Full verbatim per-point timings, VRAM, grad norms, and update records in `competition/submission.yaml`.))
+- whole sample: baseline `3366.1` -> head `66711.1` (rows/s)
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-data-processing-cpu16
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+Requires 16 pinned CPUs (~4 min).
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+White Circle Halo 1.3.0 (`70cd62be9e925056afac9b8fa005bb72573079f8`) and `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16`.
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+Applies to text-mode BFD offline dataset preparation (single shard, no VLM/completions-only template); other modes fall back transparently to stock Halo.
 
 ## Acknowledgment
 
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
-
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @phenomenon0, 2026-12-10
