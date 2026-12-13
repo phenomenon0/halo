@@ -5,16 +5,17 @@ title: Fused V=262k Chunked Softcap CE & Side-Stream Dense-MLP/DeepEP Overlap fo
 description: "Stock Gemma 4 26B-A4B SFT materializes full [B, S, 262144] softcapped logits tensors (thrashing the\
   \ CUDA allocator at 135.4 GiB on 2\xD7 H200), serializes each decoder layer's dense MLP behind DeepEP routed-expert\
   \ all-to-all collectives, and issues host-syncing contiguity checks on every sliding mask. We ship a fused chunked\
-  \ softcap linear cross-entropy head, bit-exact side-stream Dense-MLP + DeepEP overlap, and zero-sync contiguous\
-  \ mask tagging\u2014achieving 1.166\xD7 geomean (+16.6%, 5,105.5 \u2192 5,952.0 tok/s/GPU) and 2.098\xD7 at seq\
-  \ 1k max-batch (3,915.2 \u2192 8,214.1 tok/s/GPU, -7.3 GiB VRAM) while passing all 7 Halo correctness checks."
+  \ softcap linear cross-entropy head (gemma4_fused_head.py), bit-exact side-stream Dense-MLP + DeepEP overlap (gemma4.py),\
+  \ and zero-sync contiguous mask tagging (sdpa_flex_sliding.py)\u2014achieving 1.166\xD7 geomean (+16.6%, 5,105.5\
+  \ \u2192 5,952.0 tok/s/GPU) and 2.098\xD7 at seq 1k max-batch (3,915.2 \u2192 8,214.1 tok/s/GPU, -7.3 GiB VRAM)\
+  \ while passing all 7 Halo correctness checks."
 base_commit: 70cd62be9e925056afac9b8fa005bb72573079f8
 run:
   command: python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-sft-ep2 --point 1024x6
   config: scripts/benchmarks/reference/configs/gemma4-26b-a4b-sft-ep2.yaml
   gpus: 2
   hardware: H200
-  minutes: 5
+  minutes: 15
 result:
   metric: tokens per second per GPU, geometric mean over the reference row's points
   unit: tokens/s/GPU
@@ -98,18 +99,25 @@ partner:
 final_review: true
 trajectories:
 - https://huggingface.co/datasets/jethrovic/halo-competition-trajectories
-builds_on: []
+builds_on:
+- Triton
 writeup: https://huggingface.co/spaces/jethrovic/halo-opt-gemma
 artifacts:
 - competition/artifacts/result.json
 agents:
 - name: Antigravity
   model: Gemini 4 Neon
-notes: Official compare.py measurement on NVIDIA H200.
-limitations: Side-stream overlap requires CUDA EP layers. Optional Hopper FA3 sliding-window (HALO_FA3_SLIDING),
-  Split-D WGMMA D=512 global attention (HALO_WIDE_HEAD_TRITON), and fused Triton RoPE (HALO_GEMMA4_FUSED_ROPE) remain
-  opt-in behind environment flags and default off because Gemma 4 26B-A4B's large step-1 gradient norms (316-2,888)
-  amplify BF16 attention/RoPE rounding outside compare.py's strict step-2 loss_band gate.
+notes: 'Official 3-repeat compare.py on 2x NVIDIA H200: 1.166x geomean (+16.6%), peaking at 2.098x @ 1k x 6 (-7.3
+  GiB peak VRAM, 7/7 checks PASS). Active default-on optimizations: halo/kernels/gemma4_fused_head.py (V=262k chunked
+  softcap CE), halo/distributed/expert_parallel/families/gemma4.py (side-stream Dense-MLP/DeepEP overlap), and halo/models/attention/sdpa_flex_sliding.py
+  (zero-sync contiguous mask tagging). Root-cause isolation proved Gemma 4 26B step-1 grad norms (316-2,888) amplify
+  tiny BF16 attention/RoPE rounding past step-2 loss_band, so HALO_FA3_SLIDING, HALO_WIDE_HEAD_TRITON (wide_head_attention.py),
+  and HALO_GEMMA4_FUSED_ROPE stay intentionally disabled by default.'
+limitations: Side-stream overlap requires CUDA EP layers; seq 8k/16k/32k remain OOM on 2x H200 for both base and
+  head. Diagnostic isolation (jobs 6b1b312b/32cf/342f) showed Gemma 4 26B-A4B's step-1 gradient norms (316-2,888)
+  amplify tiny BF16 attention/RoPE differences past compare.py's step-2 loss_band gate, so HALO_FA3_SLIDING, HALO_WIDE_HEAD_TRITON
+  (wide_head_attention.py), and HALO_GEMMA4_FUSED_ROPE are intentionally disabled by default and retained behind
+  opt-in env flags to preserve exact measured result.json parity.
 extra:
   model: google/gemma-4-26B-A4B-it
   reference_row: gemma4-26b-a4b-sft-ep2

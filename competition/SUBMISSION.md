@@ -12,7 +12,7 @@
 
 ## What changed and why
 
-Stock Gemma 4 26B-A4B SFT materializes full [B, S, 262144] softcapped logits tensors (thrashing the CUDA allocator at 135.4 GiB on 2× H200), serializes each decoder layer's dense MLP behind DeepEP routed-expert all-to-all collectives, and issues host-syncing contiguity checks on every sliding mask. We ship a fused chunked softcap linear cross-entropy head, bit-exact side-stream Dense-MLP + DeepEP overlap, and zero-sync contiguous mask tagging—achieving 1.166× geomean (+16.6%, 5,105.5 → 5,952.0 tok/s/GPU) and 2.098× at seq 1k max-batch (3,915.2 → 8,214.1 tok/s/GPU, -7.3 GiB VRAM) while passing all 7 Halo correctness checks.
+Stock Gemma 4 26B-A4B SFT materializes full [B, S, 262144] softcapped logits tensors (thrashing the CUDA allocator at 135.4 GiB on 2× H200), serializes each decoder layer's dense MLP behind DeepEP routed-expert all-to-all collectives, and issues host-syncing contiguity checks on every sliding mask. We ship a fused chunked softcap linear cross-entropy head (gemma4_fused_head.py), bit-exact side-stream Dense-MLP + DeepEP overlap (gemma4.py), and zero-sync contiguous mask tagging (sdpa_flex_sliding.py)—achieving 1.166× geomean (+16.6%, 5,105.5 → 5,952.0 tok/s/GPU) and 2.098× at seq 1k max-batch (3,915.2 → 8,214.1 tok/s/GPU, -7.3 GiB VRAM) while passing all 7 Halo correctness checks.
 
 ## Result
 
@@ -31,15 +31,15 @@ Stock Gemma 4 26B-A4B SFT materializes full [B, S, 262144] softcapped logits ten
 python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-sft-ep2 --point 1024x6
 ```
 
-Requires 2× H200 (~5 min).
+Requires 2× H200 (~15 min cold-cache).
 
 ## What it builds on
 
-White Circle Halo 1.3.0 (`70cd62be9e925056afac9b8fa005bb72573079f8`) and `google/gemma-4-26B-A4B-it`.
+Triton; White Circle Halo 1.3.0 (`70cd62be9e925056afac9b8fa005bb72573079f8`) and `google/gemma-4-26B-A4B-it`.
 
 ## Limits
 
-Side-stream overlap requires CUDA EP layers. Optional Hopper FA3 sliding-window (HALO_FA3_SLIDING), Split-D WGMMA D=512 global attention (HALO_WIDE_HEAD_TRITON), and fused Triton RoPE (HALO_GEMMA4_FUSED_ROPE) remain opt-in behind environment flags and default off because Gemma 4 26B-A4B's large step-1 gradient norms (316-2,888) amplify BF16 attention/RoPE rounding outside compare.py's strict step-2 loss_band gate.
+Side-stream overlap requires CUDA EP layers; seq 8k/16k/32k remain OOM on 2x H200 for both base and head. Diagnostic isolation (jobs 6b1b312b/32cf/342f) showed Gemma 4 26B-A4B's step-1 gradient norms (316-2,888) amplify tiny BF16 attention/RoPE differences past compare.py's step-2 loss_band gate, so HALO_FA3_SLIDING, HALO_WIDE_HEAD_TRITON (wide_head_attention.py), and HALO_GEMMA4_FUSED_ROPE are intentionally disabled by default and retained behind opt-in env flags to preserve exact measured result.json parity.
 
 ## Acknowledgment
 
