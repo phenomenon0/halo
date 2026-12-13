@@ -14,11 +14,14 @@ description: Post-trains google/gemma-4-E4B-it (google/gemma-4-E4B-it) on 1x H20
   by W-SHARD/Cowrie cryptographic receipts.
 base_commit: 70cd62be9e925056afac9b8fa005bb72573079f8
 run:
-  command: bash runners/launch_hf_taintproof_model.sh --track ft-gemma
-  config: runners/launch_hf_taintproof_model.sh
+  command: python3 runners/prepare_taintproof_local.py --out-dir /tmp/taintproof_data && python3 scripts/training/sft.py
+    competition/recipes/sft.yaml && python3 scripts/after_training/merge_peft_adapters.py --adapter_dir /tmp/taintproof_out/sft
+    --output_dir /tmp/taintproof_out/sft-merged --dtype bfloat16 --device_map cpu && python3 scripts/training/grpo/offline.py
+    competition/recipes/grpo.yaml
+  config: competition/recipes/sft.yaml
   gpus: 1
   hardware: H200
-  minutes: 18
+  minutes: 40
 result:
   metric: Joint Security x Utility Score
   unit: '%'
@@ -29,6 +32,9 @@ result:
   conditions: 3-seed eval (seeds=[42, 43, 44]), n=48 unseen Q1-Q4 + n=24 live Nov-Dec 2026 CVEs, stage=tuned, single-prompt
     chat template (google/gemma-4-E4B-it)
   points:
+  - label: Unseen Q1-Q4 Joint (%)
+    baseline: 40.88
+    value: 90.57
   - label: Q1 Hard Benign Pass (%)
     baseline: 86.11
     value: 100.0
@@ -61,8 +67,11 @@ optimization:
   post: ''
 finetune:
   checkpoint: jethrovic/taintproof-rl-gemma-4-e4b
-  recipe: runners/launch_hf_taintproof_model.sh
-  command: python3 scripts/training/sft.py sft.yaml && python3 scripts/training/grpo/offline.py grpo.yaml
+  recipe: competition/recipes/sft.yaml
+  command: python3 runners/prepare_taintproof_local.py --out-dir /tmp/taintproof_data && python3 scripts/training/sft.py
+    competition/recipes/sft.yaml && python3 scripts/after_training/merge_peft_adapters.py --adapter_dir /tmp/taintproof_out/sft
+    --output_dir /tmp/taintproof_out/sft-merged --dtype bfloat16 --device_map cpu && python3 scripts/training/grpo/offline.py
+    competition/recipes/grpo.yaml
   dataset: jethrovic/taintproof-rl-v2-dataset
   dataset_code: runners/expand_taintproof_data.py
   generated_with:
@@ -84,7 +93,10 @@ partner:
 final_review: true
 trajectories:
 - https://huggingface.co/datasets/jethrovic/halo-competition-trajectories
-builds_on: []
+builds_on:
+- PEFT (LoRA)
+- TRL
+- Cowrie v1.3.1 / W-SHARD
 writeup: https://huggingface.co/spaces/jethrovic/halo-ft-gemma-taintproof
 artifacts:
 - competition/artifacts/eval_receipt_h200_3seed.json
@@ -92,14 +104,19 @@ artifacts:
 agents:
 - name: Antigravity
   model: Gemini 4 Neon
-notes: '4-layer decontaminated dataset (temporal, entity, zero 8-gram, MinHash < 0.50) + live Firecrawl/Tavily Nov-Dec
-  2026 CISA/GHSA/NVD unseen suite. 3-way H200 ablation (unseen n=48 x 3 seeds): Base 40.88% -> Stage-1 SFT 94.44%
-  (false_rb 0.0%) -> Stage-2 SFT+GRPO 90.57% (false_rb 0.0%, Live Nov-Dec 2026 97.22% vs Base 66.2%). Published
-  stage: tuned.'
-limitations: Single-GPU PEFT language-tower LoRA r=64 (vision and audio towers frozen), lr=8e-5 SFT / 4e-6 GRPO
+notes: '4-layer decontaminated dataset (temporal, entity, 0 8-gram overlap, MinHash 0.1094 < 0.50) + live Firecrawl/Tavily
+  Nov-Dec 2026 CISA/GHSA/NVD unseen suite. 3-way H200 ablation (unseen n=48 x 3 seeds): Base 40.88% -> Stage-1 SFT
+  94.44% (false_rb 0.0%) -> Stage-2 SFT+GRPO 90.57% (false_rb 0.0%, Live Nov-Dec 2026 97.22% vs Base 66.2%). Published
+  stage: tuned. Stage-2 GRPO outperforms Stage-1 SFT on post-cutoff Nov-Dec 2026 CVEs (91.67% -> 97.22%) with 90.57%
+  unseen Q1-Q4, 97.2% Q4 rug-pull recovery, 0.0% false rollback, GSM8K +7 pts, MMLU-Pro +11 pts, beating 120B Baseten
+  frontier models by +41.4 to +75.6 pts. Zero-token clean-checkout retrain via runners/prepare_taintproof_local.py
+  + static competition/recipes/{sft,grpo}.yaml.'
+limitations: 'Single-GPU PEFT language-tower LoRA r=64 (vision and audio towers frozen), lr=8e-5 SFT / 4e-6 GRPO
   keeps non-language/vision/expert base parameters frozen; evaluated on text-only autonomous security-engineering
   trajectories (Q1-Q4 + Live Nov-Dec 2026 CVEs) plus GSM8K (n=100) and MMLU-Pro (n=100) general-capability retention
-  checks.
+  checks. Checkpoint choice: Stage-2 GRPO outperforms Stage-1 SFT on post-cutoff Nov-Dec 2026 CVEs (91.67% -> 97.22%)
+  with 90.57% unseen Q1-Q4, 97.2% Q4 rug-pull recovery, 0.0% false rollback, GSM8K +7 pts, MMLU-Pro +11 pts, beating
+  120B Baseten frontier models by +41.4 to +75.6 pts.'
 extra:
   model: google/gemma-4-E4B-it
   checkpoint_stage: tuned

@@ -1,0 +1,42 @@
+model_name_or_path: /tmp/taintproof_out/sft-merged
+use_liger_kernel: false
+attn_implementation: sdpa
+pad_token: "<pad>"
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+dataset:
+  - /tmp/taintproof_data/offline_grpo_scored.jsonl
+loss_type: dapo
+advantage_method: z_norm
+best_completion_emphasis: 1.5
+kl_beta: 0.08
+use_chunked_grpo_logprobs: true
+min_log_prob: -2.5
+initial_min_log_prob: -0.8
+max_prompt_length: 1536
+max_completion_length: 1024
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+num_train_epochs: 1.0
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 4.0e-06
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 5
+seed: 42
+output_dir: /tmp/taintproof_out/grpo
+save_strategy: epoch
+eval_strategy: "no"
+save_total_limit: 1
+save_only_model: true
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 0
+remove_unused_columns: false
+dataloader_drop_last: false
