@@ -12,7 +12,9 @@
 
 ## What changed and why
 
-Stock Gemma 4 26B-A4B SFT materializes full [B, S, 262144] softcapped logits tensors (thrashing the CUDA allocator at 135.4 GiB on 2× H200), serializes each decoder layer's dense MLP behind DeepEP routed-expert all-to-all collectives, and issues host-syncing contiguity checks on every sliding mask. We ship a fused chunked softcap linear cross-entropy head (gemma4_fused_head.py), bit-exact side-stream Dense-MLP + DeepEP overlap (gemma4.py), and zero-sync contiguous mask tagging (sdpa_flex_sliding.py)—achieving 1.166× geomean (+16.6%, 5,105.5 → 5,952.0 tok/s/GPU) and 2.098× at seq 1k max-batch (3,915.2 → 8,214.1 tok/s/GPU, -7.3 GiB VRAM) while passing all 7 Halo correctness checks.
+**Plain-English Overview:** AI Training Infrastructure Speedup — Accelerates Gemma 4 26B fine-tuning by 2.10× at max batch (1.166× overall) on 2× NVIDIA H200 GPUs while using 7.3 GB less GPU memory, by removing a massive intermediate output buffer and overlapping parallel compute with cross-GPU communication—with exact mathematical parity and zero accuracy loss.
+
+**Technical Summary:** Stock Gemma 4 26B-A4B SFT materializes full [B, S, 262144] softcapped logits tensors (thrashing the CUDA allocator at 135.4 GiB on 2× H200), serializes each decoder layer's dense MLP behind DeepEP routed-expert all-to-all collectives, and issues host-syncing contiguity checks on every sliding mask. We ship a fused chunked softcap linear cross-entropy head (gemma4_fused_head.py), bit-exact side-stream Dense-MLP + DeepEP overlap (gemma4.py), and zero-sync contiguous mask tagging (sdpa_flex_sliding.py)—achieving 1.166× geomean (+16.6%, 5,105.5 → 5,952.0 tok/s/GPU) and 2.098× at seq 1k max-batch (3,915.2 → 8,214.1 tok/s/GPU, -7.3 GiB VRAM) while passing all 7 Halo correctness checks.
 
 ## Result
 
