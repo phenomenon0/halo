@@ -46,7 +46,7 @@ optimization:
   subset: train
   dataset_reason: Trains on the exact pinned UltraFeedback rollout dataset of qwen3-4b-offline-grpo-1gpu, which
     FineWeb raw text cannot replace.
-  post: ''
+  post: https://x.com/Phenomenon_One/status/2132302220120994136
 finetune:
   checkpoint: ''
   recipe: ''
