@@ -82,7 +82,7 @@ finetune:
     --test-file test_unseen_scenarios.jsonl --extra-test-file live_mined/test_live_nov_dec_2026.jsonl --dataset-repo
     jethrovic/taintproof-rl-v2-dataset --seeds 42,43,44 --batch-size 16 --gsm8k-n 100 --mmlu-n 100 --out eval_receipt.json
   eval_data: jethrovic/taintproof-rl-v2-dataset
-  post: ''
+  post: https://x.com/Phenomenon_One/status/2132275061046276412
 partner:
   used: 'Baseten Model APIs (504 live requests: 3-seed 120B frontier baselines openai/gpt-oss-120b & NVIDIA-Nemotron-3.5-Super-VL-120B-A12B
     + DeepSeek-V4.1-Flash blind judge) & Halo native BasetenSandbox microVM (halo-f543d5125ac04b74, 7/7 verifier
