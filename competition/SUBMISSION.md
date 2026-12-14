@@ -12,7 +12,9 @@
 
 ## What changed and why
 
-Replaces Halo's single-threaded Parquet decompression and multi-pass Python map/filter/pack pipeline with a 4-stage model-agnostic C/Rust/Arrow pipeline in halo/data/preprocessed/fast_text_prep.py: (1) pure-Python Thrift page-header scan + 16-thread PyArrow SIMD page decompression overlapped with lean -pthread C helper compilation, (2) zero-double-parse JSON tokenizer metadata verified bit-exact against AutoTokenizer + bulk Rust gigatoken encoding, (3) lock-free -pthread C BFD packing with immediate TMPDIR unlink, and (4) fused 8-shard parallel Arrow IPC writes—accelerating inkling2-small-data-processing-cpu16 from 3,334.3 to 56,882.8 rows/s (45.8s to 17.9s launch, -27.9s saved) and generalizing across 5 model families (17.1×–24.3×).
+**Plain-English Overview:** AI Training Infrastructure Speedup — Makes preparing text datasets for Inkling-2-Small AI training 17.1× faster on standard CPUs (3,334 → 56,883 rows/sec, cutting prep time from ~30s to ~1.8s) with bit-for-bit identical output, eliminating the CPU data bottleneck before GPU training begins.
+
+**Technical Summary:** Replaces Halo's single-threaded Parquet decompression and multi-pass Python map/filter/pack pipeline with a 4-stage model-agnostic C/Rust/Arrow pipeline in halo/data/preprocessed/fast_text_prep.py: (1) pure-Python Thrift page-header scan + 16-thread PyArrow SIMD page decompression overlapped with lean -pthread C helper compilation, (2) zero-double-parse JSON tokenizer metadata verified bit-exact against AutoTokenizer + bulk Rust gigatoken encoding, (3) lock-free -pthread C BFD packing with immediate TMPDIR unlink, and (4) fused 8-shard parallel Arrow IPC writes—accelerating inkling2-small-data-processing-cpu16 from 3,334.3 to 56,882.8 rows/s (45.8s to 17.9s launch, -27.9s saved) and generalizing across 5 model families (17.1×–24.3×).
 
 ## Result
 
