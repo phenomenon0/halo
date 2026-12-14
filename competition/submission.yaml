@@ -87,7 +87,7 @@ optimization:
   subset: train_sft
   dataset_reason: Trains on the exact pinned UltraChat dataset of the gpt-oss-20b-sft-ep2 reference row, which FineWeb
     raw text cannot replace.
-  post: ''
+  post: https://x.com/Phenomenon_One/status/2132303146282054059
 finetune:
   checkpoint: ''
   recipe: ''
