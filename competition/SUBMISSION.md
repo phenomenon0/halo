@@ -12,7 +12,9 @@
 
 ## What changed and why
 
-Replaces Halo's single-threaded Parquet decompression and multi-pass Python map/filter/pack pipeline with a 4-stage model-agnostic C/Rust/Arrow pipeline in halo/data/preprocessed/fast_text_prep.py: (1) pure-Python Thrift page-header scan + 16-thread PyArrow SIMD page decompression overlapped with lean -pthread C helper compilation, (2) zero-double-parse JSON tokenizer metadata verified bit-exact against AutoTokenizer + bulk Rust gigatoken encoding, (3) lock-free -pthread C BFD packing with immediate TMPDIR unlink, and (4) fused 8-shard parallel Arrow IPC writes—accelerating nemotron-3.5-lightning-data-processing-cpu16 from 3,366.1 to 66,711.1 rows/s (45.5s to 17.3s launch, -28.2s saved) and generalizing across 5 model families (17.1×–24.3×).
+**Plain-English Overview:** AI Training Infrastructure Speedup — Makes preparing text datasets for Nemotron 3.5 Lightning AI training 19.8× faster on standard CPUs (3,366 → 66,711 rows/sec, cutting prep time from ~30s to ~1.5s) with bit-for-bit identical output, eliminating the CPU data bottleneck before GPU training begins.
+
+**Technical Summary:** Replaces Halo's single-threaded Parquet decompression and multi-pass Python map/filter/pack pipeline with a 4-stage model-agnostic C/Rust/Arrow pipeline in halo/data/preprocessed/fast_text_prep.py: (1) pure-Python Thrift page-header scan + 16-thread PyArrow SIMD page decompression overlapped with lean -pthread C helper compilation, (2) zero-double-parse JSON tokenizer metadata verified bit-exact against AutoTokenizer + bulk Rust gigatoken encoding, (3) lock-free -pthread C BFD packing with immediate TMPDIR unlink, and (4) fused 8-shard parallel Arrow IPC writes—accelerating nemotron-3.5-lightning-data-processing-cpu16 from 3,366.1 to 66,711.1 rows/s (45.5s to 17.3s launch, -28.2s saved) and generalizing across 5 model families (17.1×–24.3×).
 
 ## Result
 
