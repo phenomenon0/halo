@@ -41,7 +41,7 @@ optimization:
   dataset: HuggingFaceFW/fineweb-edu
   subset: sample-10BT
   dataset_reason: Measures the exact pinned 100k-row FineWeb-Edu sample (sample/10BT/000_00000.parquet) of nemotron-3.5-lightning-data-processing-cpu16.
-  post: ''
+  post: https://x.com/Phenomenon_One/status/2132277208303485052
 finetune:
   checkpoint: ''
   recipe: ''
