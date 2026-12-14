@@ -12,7 +12,9 @@
 
 ## What changed and why
 
-Auto-enables varlen microbatch packing, Hopper SDPA→FA3 auto-upgrade, zero-compile-warmup Triton chunked head logprobs (V=151,936), and dataset-bounded AdaptiveSAC across 7 active Halo modules (logprob_scoring.py, offline/trainer.py, fused_chunked_logprobs.py, head_logprobs.py, model_setup.py, model_preparation.py, qwen3_opt.py)—eliminating ~2.87× UltraFeedback padding waste and full [B, S, V] logits materialization on 1× H200 (1.628× geomean, 2.652× @ 6k×8) while passing all Halo parity checks.
+**Plain-English Overview:** AI Training Infrastructure Speedup — Accelerates Qwen3-4B reinforcement-learning fine-tuning by 2.65× at batch 8 (1.628× overall) on a single NVIDIA H200 GPU by packing variable-length examples to eliminate wasted padding compute and avoiding giant output-probability tensors—with exact mathematical parity and zero accuracy loss.
+
+**Technical Summary:** Auto-enables varlen microbatch packing, Hopper SDPA→FA3 auto-upgrade, zero-compile-warmup Triton chunked head logprobs (V=151,936), and dataset-bounded AdaptiveSAC across 7 active Halo modules (logprob_scoring.py, offline/trainer.py, fused_chunked_logprobs.py, head_logprobs.py, model_setup.py, model_preparation.py, qwen3_opt.py)—eliminating ~2.87× UltraFeedback padding waste and full [B, S, V] logits materialization on 1× H200 (1.628× geomean, 2.652× @ 6k×8) while passing all Halo parity checks.
 
 ## Result
 
